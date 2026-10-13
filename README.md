@@ -31,3 +31,5 @@ mypy src
 ```
 
 Deployment runs `python -m adf_api.migrate` with the dedicated migrator role, then `python -m uvicorn adf_api.main:app --host 0.0.0.0 --port 8080` with the restricted API role. The umbrella Compose supplies token/password files, PostgreSQL, the semantic validator and artifact volume. No authenticated route is enabled by an empty token.
+
+[Detached offline M2 ledger](docs/offline-review-ledger.md) implements actual PostgreSQL simulation cutoffs/receipts; it exposes no HTTP route, native delivery or Git authority.

@@ -46,6 +46,15 @@ def main() -> None:
             "ADF_CI_MIGRATOR_PASSWORD_FILE=" + str(directory / "adf_migrator") + "\n"
         )
         output.write("ADF_CI_API_PASSWORD_FILE=" + str(directory / "adf_api") + "\n")
+        # Synthetic CI-only admin URL; never an operational connection or provider credential.
+        offline_url = (
+            os.environ["ADF_CI_POSTGRES_URL"].rsplit("/", 1)[0] + "/adf_api_test"
+        )
+        output.write(
+            "ADF_OFFLINE_TEST_DATABASE_URL="
+            + offline_url.replace("postgresql://", "postgresql+psycopg://", 1)
+            + "\n"
+        )
 
 
 if __name__ == "__main__":
