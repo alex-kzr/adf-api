@@ -1,5 +1,7 @@
 # adf-api
 
+The additive source-capsule M1 consent ledger and closed output/native-refusal gates are documented in [wire contracts](docs/wire-contract.md) and the [source-only umbrella checkpoint](../../docs/source-capsule-offline-checkpoint.md). Consent records do not enable provider delivery or commit permits.
+
 Authenticated FastAPI control plane and sole PostgreSQL ledger authority for ADF. This independent Git repository is a submodule of [adf-meta](https://github.com/alex-kzr/adf-meta).
 
 The service implements project/task definitions, immutable agent and registry versions, semantically validated workflow publication, planning commands, run controls, hash-bound human approvals, fenced worker leases, durable events/outbox, artifacts, Git evidence and metrics. It never launches target code or coding CLIs. The orchestrator compiles graphs; the WSL host worker executes them.

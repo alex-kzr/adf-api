@@ -92,3 +92,64 @@ completed allowlisted MCP calls are projected. Raw tool/provider output, skill
 content, unknown fields, stale epochs and unassigned capabilities are excluded.
 This proves trusted-worker materialization/reported calls, not semantic model
 consumption. Endpoint credentials, permissions and database schema are unchanged.
+
+
+## Source capsule opt-in (ADR 011 M1, M2 refused)
+
+`RunInput.review_protocol` defaults to `legacy-v1`; existing legacy request hashes,
+snapshots and leases retain their original shape. `source-capsule-v1` additionally
+pins `review_recipient` and optional `review_context_selection:{id,sha256}`. The
+recipient is exactly `{provider:"codex",backend:"shared",cli_version:"0.157.0",
+profile_id:<UUID>,account_ref:<UUID>,account_category:"chatgpt"}`. The opaque selector
+identifies a private worker-local context file; public input never carries logical
+source filenames. Protocol, selector, recipient and task criteria are stamped by
+the API, never transport overrides. Source execution approvals bind this selection.
+
+`prepare_review` selects a stable independent pinned Reviewer, reuses its successful
+source-mode writing target's worktree key, and requires all registered exact-tree
+passing checks. A successful current lease may register only the closed `capsule`
+metadata from the umbrella task contract. UUIDv5 uses the URL namespace and
+`<preparation_execution_id>:source-capsule-v1`. Metadata binds target/run/project,
+root/base/candidate trees, reviewer/config/developer, recipient hash, complete capsule
+and requirements hashes, bounded counts, byte size, and literal capability `unverified`.
+No source, names, check argv, criteria, preview path or provider output is registered.
+
+GET `/api/runs/{run_id}/review-capsules` and its orchestrator-authenticated
+`/internal/runs/{run_id}/review-capsules` counterpart return `{items,next_cursor:null}`.
+Each item is `{id,revision,metadata,snapshot_hash,grant}`; `id` equals
+`metadata.capsule_id`, and `snapshot_hash` hashes the closed metadata. `grant` is
+null or `{id,revision,state,expires_at,max_attempts,purpose,retention,snapshot_hash}`.
+States are `active`, `expired`, `revoked`, or `invalidated`. Source/task/check/identity
+drift or run cancellation/termination invalidates consent; observed invalidation
+is durable and cannot become active again when scope is restored.
+
+POST `/api/review-capsules/{capsule_id}/grant` accepts exact `capsule_sha256`,
+matching owner-entered `inspected_sha256`, current capsule `revision`, future UTC
+`expires_at` within the run deadline, purpose `independent-code-review`,
+`max_attempts:1`, and retention `{local_seconds:1..86400,
+provider_policy:"owner-accepted-subscription-retention"}`. It returns the capsule
+view. Equal live requests are idempotent; mutation, stale revision/digest, expired
+or retired consent is rejected. The immutable grant hash binds all metadata, capsule
+revision and the complete human decision. POST `/.../{capsule_id}/revoke` accepts
+the current grant `revision` and preserves the original decision plus durable
+revocation/audit evidence. Only the existing admin authentication can make decisions.
+
+Source workers must negotiate `capabilities.review_protocols` containing
+`source-capsule-v1`; legacy workers cannot claim opted-in jobs. Source `review`,
+`git_commit` and `integrate` unconditionally reject `REVIEW_CAPABILITY_UNVERIFIED`.
+Native source planners/writers also reject it; synthetic mock writers remain available
+for offline fixtures. Worker/model capability flags cannot change the refusal.
+
+Source worker events/artifacts are rejected. Results, orchestration nodes/transitions,
+reconciliation and replay use closed structural UUID/hash/status/reason projections;
+test results bind exact registered IDs and omit diagnostics. Public source runs omit
+task/source names and internal snapshots; event history/SSE replay cannot expose
+earlier raw events, and source artifact downloads are refused. Validation failures
+return issue types without submitted values or attacker-controlled field names.
+
+Migration `0002_source_capsules` adds capsule and source-grant tables; immutable
+decisions, revocations, invalidations and audit records survive stopped rollback.
+Destructive downgrade is refused. API readiness requires that schema marker and
+continues to report `runtime_ready:false`. M1 issues no send attempt or commit permit.
+Verified capsule-only native delivery, complete receipts, delivery/precommit CAS and
+semantic acceptance remain unimplemented; this is an explicit M2 stop.

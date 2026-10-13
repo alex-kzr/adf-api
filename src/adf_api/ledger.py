@@ -32,6 +32,14 @@ from .models import (
 )
 from .privacy import canonical, digest, redact
 from .schemas import ExecutionInput, ExecutionRequest, Limits, RunInput
+from .source_boundary import (
+    ERROR_CODES,
+    deny_native,
+    event_payload,
+    public_node_result,
+    public_result,
+    source_mode,
+)
 from .tool_assignments import validate_tool_assignments
 
 TERMINAL = {"succeeded", "failed", "cancelled"}
@@ -130,6 +138,8 @@ def emit(
             "INVALID_EVENT", "Event type contains invalid characters.", 422
         )
     event_id = identifier(event_id) if event_id else uid()
+    if source_mode(run):
+        payload = event_payload(kind, payload)
     payload = redact(payload, secrets)
     if len(canonical(payload).encode()) > 60000:
         raise DomainError(
@@ -184,7 +194,13 @@ def emit(
     return event
 
 
-def event_view(event: Event) -> dict[str, Any]:
+def event_view(event: Event, *, source: bool = False) -> dict[str, Any]:
+    kind, payload = event.type, event.payload
+    if source:
+        try:
+            payload = event_payload(kind, payload)
+        except DomainError:
+            kind, payload = "privacy.blocked", {"error_code": "REVIEW_OUTPUT_BLOCKED"}
     return {
         "schema_version": "1",
         "event_id": event.id,
@@ -193,22 +209,27 @@ def event_view(event: Event) -> dict[str, Any]:
         "execution_id": event.execution_id,
         "epoch": event.epoch,
         "sequence": event.sequence,
-        "type": event.type,
+        "type": kind,
         "time": event.created_at,
-        "payload": event.payload,
+        "payload": payload,
     }
 
 
 def run_view(session: Session, run: Run, *, internal: bool = False) -> dict[str, Any]:
     result = view(run)
     result.update(run.snapshot)
+    if source_mode(run):
+        result["result"] = public_result(run.result)
     result["thread_id"] = run.id
     result["control"] = {
         "pause_requested": run.pause_requested,
         "cancel_requested": run.cancel_requested,
     }
     result["nodes"] = [
-        view(row) for row in session.scalars(select(Node).where(Node.run_id == run.id))
+        {**view(row), "result": public_node_result(session, run, row)}
+        if source_mode(run)
+        else view(row)
+        for row in session.scalars(select(Node).where(Node.run_id == run.id))
     ]
     result["executions"] = [
         execution_view(row, internal=internal)
@@ -222,11 +243,50 @@ def run_view(session: Session, run: Run, *, internal: bool = False) -> dict[str,
     if not internal:
         result.pop("agents_by_role", None)
         result.pop("agent_versions", None)
+        if source_mode(run):
+            allowed = {
+                "id",
+                "revision",
+                "created_at",
+                "task_id",
+                "project_id",
+                "workflow_version_id",
+                "status",
+                "pause_requested",
+                "cancel_requested",
+                "event_sequence",
+                "integration_status",
+                "result",
+                "thread_id",
+                "control",
+                "nodes",
+                "executions",
+                "review_protocol",
+                "review_context_selection",
+                "review_recipient",
+                "root_base_sha",
+                "deadline_at",
+            }
+            result = {key: value for key, value in result.items() if key in allowed}
+            result["nodes"] = [
+                {
+                    "id": row.id,
+                    "attempt": row.attempt,
+                    "status": row.status,
+                    "result": public_node_result(session, run, row),
+                }
+                for row in session.scalars(select(Node).where(Node.run_id == run.id))
+            ]
     return result
 
 
 def execution_view(execution: Execution, *, internal: bool = False) -> dict[str, Any]:
     result = view(execution)
+    if execution.request.get("review_protocol") == "source-capsule-v1":
+        result["result"] = public_result(execution.result, execution)
+        result.pop("process_identity", None)
+        if not internal:
+            result.pop("node_id", None)
     if not internal:
         request = result.pop("request")
         result["base_sha"], result["branch"] = (
@@ -523,6 +583,19 @@ def create_run(session: Session, data: RunInput, mode: str = "execution") -> Run
             }
         )
     snapshot = {
+        **(
+            {
+                "review_protocol": data.review_protocol,
+                "review_context_selection": data.review_context_selection.model_dump()
+                if data.review_context_selection
+                else None,
+                "review_recipient": data.review_recipient.model_dump()
+                if data.review_recipient
+                else None,
+            }
+            if data.review_protocol == "source-capsule-v1"
+            else {}
+        ),
         "external_dependencies": external_dependencies,
         "dependency_hash": digest(external_dependencies),
         "task_snapshots": task_snapshots,
@@ -565,6 +638,8 @@ def create_run(session: Session, data: RunInput, mode: str = "execution") -> Run
 def control(
     session: Session, run: Run, action: str, reason: str | None = None
 ) -> dict[str, Any]:
+    if source_mode(run) and reason not in ERROR_CODES:
+        reason = None
     if action not in {"pause", "resume", "cancel"}:
         raise DomainError("INVALID_CONTROL", "Unknown control action.", 422)
     if run.status in RUN_TERMINAL:
@@ -670,6 +745,12 @@ def transition(
     result: dict[str, Any] | None,
     integration_status: str | None,
 ) -> Run:
+    if source_mode(run) and result is not None:
+        from .source_boundary import essential
+
+        essential(result)
+    if source_mode(run) and status == "completed":
+        deny_native(run, "integrate")
     if status == run.status:
         return run
     if status not in RUN_TRANSITIONS.get(run.status, set()):
@@ -812,6 +893,15 @@ def approval_bindings(run: Run) -> dict[str, Any]:
         }
     )
     return {
+        **(
+            {
+                "review_protocol": snapshot["review_protocol"],
+                "review_context_selection": snapshot["review_context_selection"],
+                "review_recipient": snapshot["review_recipient"],
+            }
+            if source_mode(run)
+            else {}
+        ),
         "graph_hash": snapshot.get("graph_hash"),
         "plan_hash": snapshot.get("plan_hash"),
         "root_base_sha": snapshot.get("root_base_sha"),
@@ -955,6 +1045,23 @@ def recorded_manual_continuation(
 
 
 def create_execution(session: Session, run: Run, data: ExecutionInput) -> Execution:
+    if source_mode(run) and data.operation in {"review", "git_commit", "integrate"}:
+        deny_native(run, data.operation)
+    if any(
+        key in data.request
+        for key in {
+            "review_protocol",
+            "review_context_selection",
+            "review_context_paths",
+            "review_recipient",
+            "acceptance_criteria",
+        }
+    ):
+        raise DomainError(
+            "INVALID_REQUEST",
+            "Transport cannot override immutable review selection.",
+            422,
+        )
     execution_id = identifier(data.execution_id)
     raw_hash = digest(data.model_dump())
     previous = session.get(Execution, execution_id)
@@ -1077,6 +1184,7 @@ def create_execution(session: Session, run: Run, data: ExecutionInput) -> Execut
     role = {
         "planner": "Planner",
         "review": "Reviewer",
+        "prepare_review": "Reviewer",
         "test": "Tester",
         "integrate": "Integrator",
     }.get(data.operation, "Developer")
@@ -1117,6 +1225,7 @@ def create_execution(session: Session, run: Run, data: ExecutionInput) -> Execut
         pinned_registries.get("mcp_server_ids", []),
     )
     provider = agent.get("provider")
+    deny_native(run, data.operation, provider)
     if (
         limits.get("provider_pin")
         and limits["provider_pin"] != provider
@@ -1145,7 +1254,7 @@ def create_execution(session: Session, run: Run, data: ExecutionInput) -> Execut
                 "CONCURRENCY_LIMIT",
                 "Pinned provider or agent concurrency limit reached.",
             )
-    if data.operation == "review" and agent["role"] != "Reviewer":
+    if data.operation in {"review", "prepare_review"} and agent["role"] != "Reviewer":
         raise DomainError(
             "INDEPENDENT_REVIEW_REQUIRED",
             "Review requires a distinct pinned Reviewer agent.",
@@ -1157,9 +1266,9 @@ def create_execution(session: Session, run: Run, data: ExecutionInput) -> Execut
             "Planning requires a pinned Planner or Architect agent.",
             403,
         )
-    if data.operation in {"planner", "review"}:
+    if data.operation in {"planner", "review", "prepare_review"}:
         agent = {**agent, "permission_profile": "observe"}
-    if data.operation == "review":
+    if data.operation in {"review", "prepare_review"}:
         target = session.get(Execution, data.request.get("target_execution_id"))
         if target and target.request.get("agent", {}).get("agent_id") == agent.get(
             "agent_id"
@@ -1229,9 +1338,17 @@ def create_execution(session: Session, run: Run, data: ExecutionInput) -> Execut
     check_ids = request.get(
         "check_ids",
         [check["id"] for check in checks]
-        if data.operation in {"test", "integrate"}
+        if data.operation in {"test", "integrate", "prepare_review"}
         else [],
     )
+    if data.operation == "prepare_review" and check_ids != [
+        check["id"] for check in checks
+    ]:
+        raise DomainError(
+            "CHECK_DENIED",
+            "Preparation requires the complete registered check set.",
+            403,
+        )
     if set(check_ids) - {check["id"] for check in checks}:
         raise DomainError(
             "CHECK_DENIED", "Only registered project checks can execute.", 403
@@ -1302,10 +1419,52 @@ def create_execution(session: Session, run: Run, data: ExecutionInput) -> Execut
             )
         if manual_continuation:
             request["resolution_approved"] = True
+    if data.operation == "prepare_review":
+        if agent.get("provider") not in {"mock", "codex"} or (
+            agent.get("provider") == "codex" and agent.get("cli_version") != "0.157.0"
+        ):
+            raise DomainError(
+                "REVIEW_PROTOCOL_UNSUPPORTED",
+                "Preparation requires the pinned Codex reviewer contract.",
+                403,
+            )
+        if run.snapshot.get("review_protocol") != "source-capsule-v1":
+            raise DomainError(
+                "REVIEW_PROTOCOL_UNSUPPORTED",
+                "Preparation requires the source protocol.",
+                403,
+            )
+        target = get(session, Execution, identifier(request["target_execution_id"]))
+        if target.request.get("review_protocol") != "source-capsule-v1":
+            raise DomainError(
+                "REVIEW_PROTOCOL_UNSUPPORTED",
+                "Legacy targets cannot be replayed into a capsule.",
+                403,
+            )
+        if target.request.get("task_id") != task.id:
+            raise DomainError(
+                "INVALID_REFERENCE", "Preparation must use its target task.", 403
+            )
+        request["worktree_key"] = target.request["worktree_key"]
+        predecessors = list(target.request.get("predecessor_commits", []))
+        base = target.request["execution_base_sha"]
+        request["git_branch"] = target.request["git_branch"]
+        request["task_prompt"] = target.request.get("task_prompt", "")
     agent_limits = agent.get("limits", {})
     request.update(
         {
             "schema_version": "1",
+            **(
+                {
+                    "review_protocol": run.snapshot["review_protocol"],
+                    "review_context_selection": run.snapshot.get(
+                        "review_context_selection"
+                    ),
+                    "review_recipient": run.snapshot["review_recipient"],
+                }
+                if source_mode(run)
+                else {}
+            ),
             "execution_id": execution_id,
             "run_id": run.id,
             "task_id": task.id,
@@ -1316,14 +1475,25 @@ def create_execution(session: Session, run: Run, data: ExecutionInput) -> Execut
             "policy_version": limits.get("version_id"),
             "root_base_sha": run.snapshot.get("root_base_sha"),
             "execution_base_sha": base,
-            "worktree_key": execution_id,
-            "git_branch": "factory/integration/" + run.id
-            if data.operation == "integrate"
-            else "factory/task/" + task.id + "/" + execution_id,
+            "worktree_key": request.get("worktree_key", execution_id)
+            if data.operation == "prepare_review"
+            else execution_id,
+            "git_branch": request["git_branch"]
+            if data.operation == "prepare_review"
+            else (
+                "factory/integration/" + run.id
+                if data.operation == "integrate"
+                else "factory/task/" + task.id + "/" + execution_id
+            ),
             "task_prompt": request.get(
                 "task_prompt", task_snapshot.get("description", "")
             ),
             "expected_files": task_snapshot.get("expected_files", []),
+            **(
+                {"acceptance_criteria": task_snapshot.get("acceptance_criteria", [])}
+                if source_mode(run)
+                else {}
+            ),
             "allowed_tool_ids": agent["allowed_tools"],
             "check_ids": check_ids,
             "env_allowlist": request.get("env_allowlist", []),

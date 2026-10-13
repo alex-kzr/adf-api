@@ -51,7 +51,7 @@ def target_evidence(
     session: Session, run: Run, request: dict[str, Any], operation: str
 ) -> None:
     target_id = request.get("target_execution_id")
-    if operation not in {"test", "review", "git_commit"}:
+    if operation not in {"test", "review", "prepare_review", "git_commit"}:
         return
     target = session.get(Execution, target_id) if target_id else None
     if (

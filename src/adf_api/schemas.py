@@ -3,6 +3,7 @@
 import re
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, Self
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -192,6 +193,32 @@ class PolicyManifest(Limits):
     )
 
 
+class ReviewRecipient(Input):
+    provider: Literal["codex"]
+    backend: Literal["shared"]
+    cli_version: Literal["0.157.0"]
+    profile_id: str
+    account_ref: str
+    account_category: Literal["chatgpt"]
+
+    @field_validator("profile_id", "account_ref")
+    @classmethod
+    def canonical_uuid(cls, value: str) -> str:
+        if str(UUID(value)) != value:
+            raise ValueError("Canonical UUID required.")
+        return value
+
+
+class ReviewContextSelection(Input):
+    id: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("id")
+    @classmethod
+    def opaque_uuid(cls, value: str) -> str:
+        return ReviewRecipient.canonical_uuid(value)
+
+
 class RunInput(Input):
     task_id: str
     workflow_version_id: str | None = None
@@ -199,6 +226,33 @@ class RunInput(Input):
     policy_id: str | None = None
     root_base_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     plan: dict[str, Any] | None = None
+    review_protocol: Literal["legacy-v1", "source-capsule-v1"] = "legacy-v1"
+    review_context_selection: ReviewContextSelection | None = None
+    review_recipient: ReviewRecipient | None = None
+
+    @model_validator(mode="after")
+    def source_selection(self) -> Self:
+        if (
+            self.review_protocol == "source-capsule-v1"
+            and self.review_recipient is None
+        ):
+            raise ValueError("Source mode requires a recipient.")
+        if self.review_protocol == "legacy-v1" and (
+            self.review_context_selection or self.review_recipient
+        ):
+            raise ValueError("Source selection requires source mode.")
+        return self
+
+    def command_payload(self) -> dict[str, Any]:
+        result = self.model_dump()
+        if self.review_protocol == "legacy-v1":
+            for field in (
+                "review_protocol",
+                "review_context_selection",
+                "review_recipient",
+            ):
+                result.pop(field, None)
+        return result
 
 
 class DecomposeInput(Input):
@@ -241,6 +295,7 @@ class ExecutionInput(Input):
         "repo_inspect",
         "test",
         "review",
+        "prepare_review",
         "git_commit",
         "integrate",
     ]
@@ -325,3 +380,64 @@ class ApprovalInput(Input):
 class ReconcileInput(LeaseInput):
     process_stopped: bool
     evidence: dict[str, Any]
+
+
+class CapsuleMetadata(Input):
+    protocol: Literal["source-capsule-v1"]
+    capsule_id: str
+    project_id: str
+    run_id: str
+    target_execution_id: str
+    root_base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    base_tree_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    tree_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    capsule_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    requirements_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    recipient_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    file_count: int = Field(ge=0, le=16, strict=True)
+    version_count: int = Field(ge=0, le=32, strict=True)
+    serialized_bytes: int = Field(ge=1, le=65536, strict=True)
+    reviewer_id: str
+    reviewer_config_id: str
+    developer_id: str
+    recipient: ReviewRecipient
+    delivery_capability: Literal["unverified"]
+
+    @field_validator(
+        "capsule_id",
+        "project_id",
+        "run_id",
+        "target_execution_id",
+        "reviewer_id",
+        "reviewer_config_id",
+        "developer_id",
+    )
+    @classmethod
+    def opaque_uuid(cls, value: str) -> str:
+        return ReviewRecipient.canonical_uuid(value)
+
+
+class CapsuleRetention(Input):
+    local_seconds: int = Field(ge=1, le=86400, strict=True)
+    provider_policy: Literal["owner-accepted-subscription-retention"]
+
+
+class CapsuleGrantInput(Input):
+    capsule_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    inspected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    revision: int = Field(ge=1, strict=True)
+    expires_at: str
+    purpose: Literal["independent-code-review"]
+    max_attempts: Literal[1]
+    retention: CapsuleRetention
+
+    @field_validator("max_attempts", mode="before")
+    @classmethod
+    def one_attempt(cls, value: Any) -> Any:
+        if type(value) is not int or value != 1:
+            raise ValueError("Exactly one attempt required.")
+        return value
+
+
+class CapsuleRevokeInput(Input):
+    revision: int = Field(ge=1, strict=True)

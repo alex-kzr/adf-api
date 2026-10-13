@@ -31,6 +31,7 @@ from .models import Approval, Artifact, Audit, Event, Execution, Node, Run, Work
 from .privacy import canonical
 from .routes_definitions import page
 from .schemas import DecisionInput, DecomposeInput, RunInput
+from .source_boundary import blocked, public_node_result, source_mode
 
 
 def build_router(database: Database, settings: Settings) -> APIRouter:
@@ -72,7 +73,7 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 session,
                 idempotency_key,
                 "admin:/api/runs",
-                body.model_dump(),
+                body.command_payload(),
                 lambda: public_run(session, create_run(session, body)),
             )
 
@@ -134,10 +135,17 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
     @router.get("/runs/{run_id}/nodes")
     def nodes(run_id: str) -> dict[str, Any]:
         with database.transaction() as session:
-            get(session, Run, identifier(run_id))
+            run = get(session, Run, identifier(run_id))
             return {
                 "items": [
-                    view(row)
+                    {
+                        "id": row.id,
+                        "attempt": row.attempt,
+                        "status": row.status,
+                        "result": public_node_result(session, run, row),
+                    }
+                    if source_mode(run)
+                    else view(row)
                     for row in session.scalars(
                         select(Node).where(Node.run_id == run_id)
                     )
@@ -165,10 +173,16 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
     @router.get("/runs/{run_id}/approvals")
     def approvals(run_id: str) -> dict[str, Any]:
         with database.transaction() as session:
-            get(session, Run, identifier(run_id))
+            run = get(session, Run, identifier(run_id))
             return {
                 "items": [
-                    view(row)
+                    {
+                        key: value
+                        for key, value in view(row).items()
+                        if key != "snapshot"
+                    }
+                    if source_mode(run)
+                    else view(row)
                     for row in session.scalars(
                         select(Approval).where(Approval.run_id == run_id)
                     )
@@ -235,7 +249,10 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                     "approval.decided",
                     {"approval_id": approval.id, "decision": body.decision},
                 )
-                return view(approval)
+                result = view(approval)
+                if source_mode(run):
+                    result.pop("snapshot", None)
+                return result
 
             return idempotent(
                 session,
@@ -248,7 +265,9 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
     @router.get("/runs/{run_id}/artifacts")
     def artifacts(run_id: str) -> dict[str, Any]:
         with database.transaction() as session:
-            get(session, Run, identifier(run_id))
+            run = get(session, Run, identifier(run_id))
+            if source_mode(run):
+                return {"items": [], "next_cursor": None}
             return {
                 "items": [
                     view(row)
@@ -263,6 +282,8 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
     def artifact_content(artifact_id: str) -> FileResponse:
         with database.transaction() as session:
             artifact = get(session, Artifact, identifier(artifact_id))
+            if source_mode(get(session, Run, artifact.run_id)):
+                raise blocked()
             path = settings.artifact_root / artifact.storage_key
             if (
                 path.is_symlink()
@@ -291,6 +312,8 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
         with database.transaction() as session:
             run = get(session, Run, identifier(run_id))
             items = []
+            if source_mode(run):
+                return {"items": [], "next_cursor": None}
             for execution in session.scalars(
                 select(Execution).where(Execution.run_id == run_id)
             ):
@@ -317,7 +340,7 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
         run_id: str, after: int = Query(0, ge=0), limit: int = Query(200, ge=1, le=200)
     ) -> dict[str, Any]:
         with database.transaction() as session:
-            get(session, Run, identifier(run_id))
+            run = get(session, Run, identifier(run_id))
             rows = list(
                 session.scalars(
                     select(Event)
@@ -327,7 +350,9 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 )
             )
             return {
-                "items": [event_view(row) for row in rows[:limit]],
+                "items": [
+                    event_view(row, source=source_mode(run)) for row in rows[:limit]
+                ],
                 "next_cursor": rows[limit - 1].run_sequence
                 if len(rows) > limit
                 else None,
@@ -378,9 +403,9 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                         "id: "
                         + str(cursor)
                         + "\nevent: "
-                        + row.type
+                        + event_view(row, source=source_mode(run))["type"]
                         + "\ndata: "
-                        + canonical(event_view(row))
+                        + canonical(event_view(row, source=source_mode(run)))
                         + "\n\n"
                     )
                 if terminal and not rows:

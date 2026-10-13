@@ -30,6 +30,7 @@ from .models import Approval, Command, Execution, Node, Outbox, Run
 from .plans import save_plan
 from .privacy import digest, redact
 from .schemas import ApprovalInput, ExecutionInput, NodeInput, TransitionInput
+from .source_boundary import blocked, essential, node_result, source_mode
 
 
 def build_router(database: Database, settings: Settings) -> APIRouter:
@@ -97,6 +98,8 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
     ) -> dict[str, Any]:
         with database.transaction() as session:
             row = get(session, Command, identifier(command_id), lock=True)
+            if source_mode(get(session, Run, row.run_id)) and body:
+                essential(body)
             row.status = "applied"
             if body:
                 row.data = {**row.data, "result": redact(body)}
@@ -129,6 +132,8 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
     def run_transition(run_id: str, body: TransitionInput) -> dict[str, Any]:
         with database.transaction() as session:
             run = lock_run(session, run_id)
+            if source_mode(run) and body.result is not None:
+                essential(body.result)
             if body.revision is not None and run.revision != body.revision:
                 raise DomainError("VERSION_CONFLICT", "Run revision changed.")
             return run_view(
@@ -172,10 +177,15 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
     def node_update(run_id: str, body: NodeInput) -> dict[str, Any]:
         with database.transaction() as session:
             run = lock_run(session, run_id)
-            graph_ids = {
-                node["id"]
+            graph_nodes = {
+                node["id"]: node
                 for node in (run.snapshot.get("graph_json") or {}).get("nodes", [])
             }
+            graph_ids = set(graph_nodes)
+            if source_mode(run):
+                node_result(
+                    session, run, body.node_id, body.attempt, body.status, body.result
+                )
             if (
                 body.node_id not in graph_ids
                 and not body.node_id.startswith("__")
@@ -330,12 +340,16 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 body.get("payload", {}),
                 event_id=body.get("event_id"),
             )
-            return event_view(event)
+            return event_view(
+                event, source=source_mode(get(session, Run, event.run_id))
+            )
 
     @router.post("/runs/{run_id}/plan")
     def plan(run_id: str, body: dict[str, Any]) -> dict[str, Any]:
         with database.transaction() as session:
             run = lock_run(session, run_id)
+            if source_mode(run):
+                raise blocked()
             source_hash = body.get("source_plan_hash") or digest(body.get("tasks"))
             if run.snapshot.get("plan") and source_hash == run.snapshot.get(
                 "source_plan_hash"

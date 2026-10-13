@@ -44,7 +44,7 @@ def pg(tmp_path: Path) -> Iterator[dict[str, Any]]:
     with database.transaction() as session:
         assert (
             session.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0001_control_plane"
+            == "0002_source_capsules"
         )
     owned_run_ids: list[str] = []
     with TestClient(create_app(settings, database, TestValidator())) as client:

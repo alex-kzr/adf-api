@@ -11,6 +11,7 @@ from .definitions import Validator, get
 from .errors import DomainError
 from .ledger import lock_run
 from .models import Audit, Worker
+from .source_boundary import blocked, source_mode
 
 
 def build_router(database: Database, validator: Validator) -> APIRouter:
@@ -49,6 +50,8 @@ def build_router(database: Database, validator: Validator) -> APIRouter:
     def graph_proposal(run_id: str, body: dict[str, Any]) -> dict[str, Any]:
         with database.transaction() as session:
             run = lock_run(session, run_id)
+            if source_mode(run):
+                raise blocked()
             if body.get("plan_hash") != run.snapshot.get("plan_hash"):
                 raise DomainError(
                     "SNAPSHOT_STALE", "The graph proposal must bind the current plan."

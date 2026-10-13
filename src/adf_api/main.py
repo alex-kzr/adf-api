@@ -21,6 +21,7 @@ from .db import Database
 from .definitions import RemoteValidator, Validator
 from .errors import DomainError
 from .privacy import redact
+from .review_capsules import build_router as capsule_router
 from .routes_definitions import build_router as definition_router
 from .routes_metadata import build_router as metadata_router
 from .routes_orchestrator import build_router as orchestrator_router
@@ -171,9 +172,7 @@ def create_app(
             return error(
                 request, "INTERNAL_ERROR", "Unexpected validation failure.", 500
             )
-        issues = [
-            {"loc": list(issue["loc"]), "type": issue["type"]} for issue in exc.errors()
-        ]
+        issues = [{"type": issue["type"]} for issue in exc.errors()]
         return error(
             request,
             "VALIDATION_ERROR",
@@ -237,13 +236,13 @@ def create_app(
                     settings.allowed_roots,
                 ]
             )
-            if current != "0001_control_plane" or not configured:
+            if current != "0002_source_capsules" or not configured:
                 return JSONResponse(
                     status_code=503,
                     content={
                         "code": "CONFIGURATION_INCOMPLETE",
                         "service": "adf-api",
-                        "database_ready": current == "0001_control_plane",
+                        "database_ready": current == "0002_source_capsules",
                         "runtime_ready": False,
                     },
                 )
@@ -269,6 +268,7 @@ def create_app(
         definition_router(database, settings, validator or RemoteValidator(settings))
     )
     app.include_router(runtime_router(database, settings))
+    app.include_router(capsule_router(database))
     app.include_router(orchestrator_router(database, settings))
     app.include_router(worker_router(database, settings))
     app.include_router(plan_router(database, settings))

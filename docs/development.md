@@ -46,3 +46,14 @@ The worker proves filesystem containment, process death and real provider capabi
 Primary references: [SQLAlchemy identity-map refresh](https://docs.sqlalchemy.org/en/20/orm/queryguide/api.html#populate-existing), [SQLAlchemy sessions](https://docs.sqlalchemy.org/en/20/orm/session_basics.html), [Alembic migration tutorial](https://alembic.sqlalchemy.org/en/latest/tutorial.html). Dependency versions are pinned in `requirements.lock`; adapter upgrades require corresponding worker/orchestrator contract tests.
 
 Codex tool registry mappings support the owned `adf.scoped-files.v1` read-only MCP contract. `test_scoped_tool_registry.py` exercises real HTTP registry/agent mutations, immutable run/claim snapshots, configuration drift and dispatch rejection. The API checks declarative assignment boundaries; filesystem isolation, symlink races, scoped MCP stdio behavior and actual CLI calls are verified by the runtime worker and umbrella acceptance suite.
+
+
+## ADR 011 offline validation
+
+`test_source_capsules.py` exercises opt-in snapshots, exact inspected consent,
+revocation/expiry/durable invalidation, identity/tree/scope drift, protocol negotiation,
+native refusal and private output/replay guards through isolated HTTP/SQLite fixtures.
+`test_source_capsule_migration.py` compiles the additive PostgreSQL DDL without a
+connection and verifies SQLite upgrade preserves existing rows. These checks make
+no provider calls and provide no live PostgreSQL concurrency or native disclosure
+evidence. Source-mode mock fixtures are synthetic; native routes remain refused.

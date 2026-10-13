@@ -34,6 +34,15 @@ from .schemas import (
     ResultInput,
     WorkerInput,
 )
+from .source_boundary import (
+    PROTOCOL,
+    blocked,
+    deny_native,
+    essential,
+    public_result,
+    source_mode,
+)
+from .source_boundary import proof as source_proof
 
 
 def build_router(database: Database, settings: Settings) -> APIRouter:
@@ -110,6 +119,23 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
             run, execution = records(session, execution_id)
             worker_id = body.get("worker_id", "")
             worker = get(session, Worker, worker_id)
+            if source_mode(run):
+                protocols = worker.capabilities.get("review_protocols", [])
+                if (
+                    not isinstance(protocols, list)
+                    or PROTOCOL not in protocols
+                    or execution.request.get("review_protocol") != PROTOCOL
+                ):
+                    raise DomainError(
+                        "REVIEW_PROTOCOL_UNSUPPORTED",
+                        "The worker must negotiate the source protocol.",
+                        403,
+                    )
+                deny_native(
+                    run,
+                    execution.operation,
+                    execution.request.get("agent", {}).get("provider"),
+                )
             project = execution.request["project"]
             if (
                 project["allowed_root"] not in worker.allowed_roots
@@ -130,7 +156,9 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                     "epoch": execution.epoch,
                     "status": execution.status,
                     "terminal": True,
-                    "result": execution.result,
+                    "result": public_result(execution.result, execution)
+                    if source_mode(run)
+                    else execution.result,
                     "request": execution.request,
                     "lease_expires_at": execution.lease_expires_at,
                 }
@@ -163,7 +191,9 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                         "status": "cancelled",
                         "terminal": True,
                         "request": execution.request,
-                        "result": execution.result,
+                        "result": public_result(execution.result, execution)
+                        if source_mode(run)
+                        else execution.result,
                     }
                 if run.pause_requested or run.status == "paused":
                     raise DomainError(
@@ -214,6 +244,8 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 clock(session) + timedelta(seconds=settings.lease_seconds)
             ).isoformat()
             if body.process_identity:
+                if source_mode(run):
+                    source_proof(body.process_identity)
                 if (
                     execution.process_identity
                     and execution.process_identity != body.process_identity
@@ -254,6 +286,8 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
             lease(
                 session, run, execution, body.worker_id, body.epoch, allow_terminal=True
             )
+            if source_mode(run) and body.events:
+                raise blocked()
             result = []
             for item in body.events:
                 event = emit(
@@ -293,7 +327,17 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 allow_terminal=True,
                 allow_expired=body.status in {"failed", "cancelled", "uncertain"},
             )
-            payload = redact(body.result, secrets)
+            payload = (
+                essential(body.result, execution)
+                if source_mode(run)
+                else redact(body.result, secrets)
+            )
+            if source_mode(run) and body.status == "succeeded":
+                deny_native(
+                    run,
+                    execution.operation,
+                    execution.request.get("agent", {}).get("provider"),
+                )
             status = (
                 "cancelled"
                 if run.cancel_requested and body.status == "succeeded"
@@ -322,6 +366,10 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 )
             if status == "succeeded":
                 successful_result(session, run, execution, payload)
+                if execution.operation == "prepare_review":
+                    from .review_capsules import register_capsule
+
+                    register_capsule(session, run, execution, payload)
             execution.status, execution.result, execution.revision = (
                 status,
                 payload,
@@ -371,7 +419,7 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 allow_expired=True,
                 allow_terminal=True,
             )
-            proof = body.evidence
+            proof = source_proof(body.evidence) if source_mode(run) else body.evidence
             if (
                 not body.process_stopped
                 or not proof.get("journal_id")
@@ -382,6 +430,13 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                     "Reconciliation requires a bound supervisor journal and reacquired worktree lock.",
                 )
             identity = execution.process_identity
+            if source_mode(run) and execution.status not in TERMINAL:
+                if not identity:
+                    raise DomainError(
+                        "PROCESS_PROOF_REQUIRED",
+                        "Source reconciliation requires a previously recorded supervisor identity.",
+                    )
+                source_proof(identity)
             if identity and any(
                 proof.get(key) != identity.get(key)
                 for key in ["pid", "start_ticks", "pgid", "session_id", "journal_id"]
@@ -401,7 +456,11 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
             execution.result = {
                 "reason": "SUPERVISOR_RECONCILED",
                 "process_stopped": True,
-                "reconciliation": redact(proof, secrets),
+                **(
+                    {}
+                    if source_mode(run)
+                    else {"reconciliation": redact(proof, secrets)}
+                ),
             }
             emit(
                 session,
@@ -413,6 +472,10 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.post("/executions/{execution_id}/artifacts", status_code=201)
     def artifact(execution_id: str, body: ArtifactInput) -> dict[str, Any]:
+        with database.transaction() as session:
+            run, _execution = records(session, execution_id)
+            if source_mode(run):
+                raise blocked()
         try:
             content = base64.b64decode(body.content_base64, validate=True)
         except ValueError as exc:

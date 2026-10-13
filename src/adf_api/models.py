@@ -223,3 +223,31 @@ class Audit(Record, Base):
     action: Mapped[str] = mapped_column(String(128))
     resource_id: Mapped[str] = mapped_column(String(128))
     payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class ReviewCapsule(Record, Base):
+    __tablename__ = "review_capsules"
+    __table_args__: Any = {"schema": "runtime"}
+    run_id: Mapped[str] = mapped_column(ForeignKey("runtime.runs.id"), index=True)
+    preparation_execution_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime.executions.id"), unique=True
+    )
+    target_execution_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime.executions.id")
+    )
+    data: Mapped[dict[str, Any]] = mapped_column(JSON)
+    snapshot_hash: Mapped[str] = mapped_column(String(64))
+    binding_hash: Mapped[str] = mapped_column(String(64))
+
+
+class SourceDisclosureGrant(Record, Base):
+    __tablename__ = "source_disclosure_grants"
+    __table_args__: Any = {"schema": "control"}
+    capsule_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime.review_capsules.id"), unique=True
+    )
+    snapshot_hash: Mapped[str] = mapped_column(String(64))
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSON)
+    expires_at: Mapped[str] = mapped_column(String(40))
+    revoked_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    invalidated_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
