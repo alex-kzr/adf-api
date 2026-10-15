@@ -251,3 +251,37 @@ class SourceDisclosureGrant(Record, Base):
     expires_at: Mapped[str] = mapped_column(String(40))
     revoked_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     invalidated_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+
+
+class HumanPilot(Record, Base):
+    """Opaque human authority state; no source or native execution grant."""
+
+    __tablename__ = "human_pilots"
+    __table_args__: Any = {"schema": "runtime"}
+    active_slot: Mapped[str | None] = mapped_column(
+        String(32), unique=True, nullable=True
+    )
+    state: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class HumanDispatch(Record, Base):
+    """Dispatch and transactional outbox; Redis is only an opaque wake-up."""
+
+    __tablename__ = "human_dispatches"
+    __table_args__: Any = (
+        UniqueConstraint("run_id", "command_hash"),
+        {"schema": "runtime"},
+    )
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime.human_pilots.id"), index=True
+    )
+    operation: Mapped[str] = mapped_column(String(32))
+    subject_id: Mapped[str] = mapped_column(String(36))
+    command_hash: Mapped[str] = mapped_column(String(64))
+    authority_revision: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(32))
+    epoch: Mapped[int] = mapped_column(Integer, default=0)
+    worker_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    lease_until: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    stream_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)

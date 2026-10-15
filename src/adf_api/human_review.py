@@ -1,7 +1,8 @@
 """Constructor-injected offline human protocol; never an operational execution grant.
 
-The dedicated SQLite store is for synthetic qualification. It is not the runtime
-ledger, and has no native/provider/queue route or production migration.
+The strict dedicated SQLite constructor is for synthetic qualification. A separate
+human_dispatch adapter supplies migrated PostgreSQL/queue storage; neither
+constructor admits native providers or changes operational execution permissions.
 """
 
 from __future__ import annotations
@@ -216,6 +217,7 @@ class HumanReviewLedger:
             or any((parsed.host, parsed.username, parsed.password, parsed.port))
         ):
             raise fail("OFFLINE_STORE_REQUIRED")
+        self._table = _runs
         self.url = url
         self.engine = create_engine(url, connect_args={"check_same_thread": False})
         if set(inspect(self.engine).get_table_names()) - {_runs.name}:
@@ -230,7 +232,13 @@ class HumanReviewLedger:
         return now.astimezone(UTC)
 
     def _load(self, db: Connection, run_id: str) -> tuple[dict[str, Any], int]:
-        row = db.execute(select(_runs).where(_runs.c.id == run_id)).mappings().first()
+        row = (
+            db.execute(
+                select(self._table).where(self._table.c.id == run_id).with_for_update()
+            )
+            .mappings()
+            .first()
+        )
         if row is None:
             raise fail("HUMAN_RUN_MISSING")
         state = copy.deepcopy(row["state"])
@@ -247,16 +255,22 @@ class HumanReviewLedger:
             }
         return state, int(row["revision"])
 
+    def _hold_slot(self, db: Connection, state: dict[str, Any]) -> bool:
+        return any(intent["state"] != "published" for intent in state["intents"])
+
     def _save(self, db: Connection, state: dict[str, Any], revision: int) -> None:
-        unsettled = any(intent["state"] != "published" for intent in state["intents"])
+        unsettled = self._hold_slot(db, state)
         slot = (
             None
             if state["status"] in {"cancelled", "completed"} and not unsettled
             else "offline-pilot"
         )
         changed = db.execute(
-            update(_runs)
-            .where(_runs.c.id == state["spec"]["run_id"], _runs.c.revision == revision)
+            update(self._table)
+            .where(
+                self._table.c.id == state["spec"]["run_id"],
+                self._table.c.revision == revision,
+            )
             .values(state=state, revision=revision + 1, active_slot=slot)
         )
         if changed.rowcount != 1:
@@ -336,7 +350,9 @@ class HumanReviewLedger:
         try:
             with self.engine.begin() as db:
                 existing = (
-                    db.execute(select(_runs).where(_runs.c.id == spec.run_id))
+                    db.execute(
+                        select(self._table).where(self._table.c.id == spec.run_id)
+                    )
                     .mappings()
                     .first()
                 )
@@ -363,7 +379,7 @@ class HumanReviewLedger:
                     "execution_allowed": False,
                 }
                 db.execute(
-                    _runs.insert().values(
+                    self._table.insert().values(
                         id=spec.run_id,
                         revision=1,
                         active_slot="offline-pilot",

@@ -61,3 +61,7 @@ evidence. Source-mode mock fixtures are synthetic; native routes remain refused.
 ## Offline human-review pilot
 
 See the [implemented protocol and module checks](../../../docs/human-review-offline-checkpoint.md) and [separate live admission gates](../../../docs/human-review-live-admission.md). Native execution and original SPEC A5 remain unaccepted. This module is not installed by source tests.
+
+## Human-review storage and queue source wiring
+
+See the [source implementation, concrete adapters and qualification limits](../../../docs/human-review-wiring-checkpoint.md). Explicit constructor composition remains disabled by default. No installation, authorization change, native provider start or readiness is implied.

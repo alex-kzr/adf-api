@@ -20,6 +20,8 @@ from .config import Settings
 from .db import Database
 from .definitions import RemoteValidator, Validator
 from .errors import DomainError
+from .human_dispatch import PostgresHumanAuthority
+from .human_dispatch import build_router as human_dispatch_router
 from .human_review import HumanReviewLedger
 from .human_review import build_router as human_review_router
 from .privacy import redact
@@ -254,13 +256,13 @@ def create_app(
                     settings.allowed_roots,
                 ]
             )
-            if current != "0002_source_capsules" or not configured:
+            if current != "0003_human_review" or not configured:
                 return JSONResponse(
                     status_code=503,
                     content={
                         "code": "CONFIGURATION_INCOMPLETE",
                         "service": "adf-api",
-                        "database_ready": current == "0002_source_capsules",
+                        "database_ready": current == "0003_human_review",
                         "runtime_ready": False,
                     },
                 )
@@ -289,6 +291,8 @@ def create_app(
     app.include_router(capsule_router(database))
     if human_review is not None:
         app.include_router(human_review_router(human_review))
+        if isinstance(human_review, PostgresHumanAuthority):
+            app.include_router(human_dispatch_router(human_review))
     app.include_router(orchestrator_router(database, settings))
     app.include_router(worker_router(database, settings))
     app.include_router(plan_router(database, settings))
