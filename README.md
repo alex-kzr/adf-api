@@ -1,5 +1,7 @@
 # adf-api
 
+Owner-selected [human-review offline pilot](../../docs/human-review-offline-checkpoint.md): constructor-only synthetic protocol, private exact snapshots and separate final review. Operational/native admission remains closed; no installed runtime or provider permission changes.
+
 The additive source-capsule M1 consent ledger and closed output/native-refusal gates are documented in [wire contracts](docs/wire-contract.md) and the [source-only umbrella checkpoint](../../docs/source-capsule-offline-checkpoint.md). Consent records do not enable provider delivery or commit permits.
 
 Authenticated FastAPI control plane and sole PostgreSQL ledger authority for ADF. This independent Git repository is a submodule of [adf-meta](https://github.com/alex-kzr/adf-meta).

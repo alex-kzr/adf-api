@@ -20,6 +20,8 @@ from .config import Settings
 from .db import Database
 from .definitions import RemoteValidator, Validator
 from .errors import DomainError
+from .human_review import HumanReviewLedger
+from .human_review import build_router as human_review_router
 from .privacy import redact
 from .review_capsules import build_router as capsule_router
 from .routes_definitions import build_router as definition_router
@@ -52,8 +54,17 @@ def create_app(
     settings: Settings | None = None,
     database: Database | None = None,
     validator: Validator | None = None,
+    human_review: HumanReviewLedger | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_environment()
+    if human_review is not None:
+        scoped = (
+            settings.admin_token,
+            settings.worker_token,
+            settings.orchestrator_token,
+        )
+        if not all(scoped) or len(set(scoped)) != 3:
+            raise ValueError("HUMAN_SCOPED_AUTH_REQUIRED")
     database = database or Database(settings.database_url)
     app = FastAPI(title="ADF control API", version="0.1.0")
     app.state.settings, app.state.database = settings, database
@@ -121,6 +132,13 @@ def create_app(
                     "A valid scoped bearer token is required.",
                     401,
                 )
+            request.state.principal = (
+                "worker"
+                if worker_route
+                else "orchestrator"
+                if path.startswith("/internal/")
+                else "admin"
+            )
             if request.method in {"POST", "PATCH", "PUT"}:
                 length = request.headers.get("content-length")
                 maximum = (
@@ -269,6 +287,8 @@ def create_app(
     )
     app.include_router(runtime_router(database, settings))
     app.include_router(capsule_router(database))
+    if human_review is not None:
+        app.include_router(human_review_router(human_review))
     app.include_router(orchestrator_router(database, settings))
     app.include_router(worker_router(database, settings))
     app.include_router(plan_router(database, settings))

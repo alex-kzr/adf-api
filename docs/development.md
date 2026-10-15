@@ -57,3 +57,7 @@ native refusal and private output/replay guards through isolated HTTP/SQLite fix
 connection and verifies SQLite upgrade preserves existing rows. These checks make
 no provider calls and provide no live PostgreSQL concurrency or native disclosure
 evidence. Source-mode mock fixtures are synthetic; native routes remain refused.
+
+## Offline human-review pilot
+
+See the [implemented protocol and module checks](../../../docs/human-review-offline-checkpoint.md) and [separate live admission gates](../../../docs/human-review-live-admission.md). Native execution and original SPEC A5 remain unaccepted. This module is not installed by source tests.
