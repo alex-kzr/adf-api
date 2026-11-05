@@ -1,5 +1,5 @@
 import pytest
-from test_postgres import require_test_database
+from test_postgres import pg, require_test_database
 
 
 def test_test_database_requires_matching_actual_target() -> None:
@@ -18,3 +18,13 @@ def test_test_database_requires_matching_actual_target() -> None:
         )
     with pytest.raises(RuntimeError):
         require_test_database("postgresql://host/adf", "postgresql://host/adf")
+
+
+def test_mismatched_target_is_rejected_before_reading_password_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv("ADF_TEST_DATABASE_URL", "postgresql://example/adf_api_test")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/adf")
+    monkeypatch.setenv("ADF_DB_PASSWORD_FILE", str(tmp_path / "must-not-be-read"))
+    with pytest.raises(RuntimeError, match="explicitly selected test database"):
+        next(pg.__wrapped__(tmp_path))

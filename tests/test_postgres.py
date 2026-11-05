@@ -43,6 +43,7 @@ def require_test_database(requested_url: str, actual_url: str) -> None:
 @pytest.fixture
 def pg(tmp_path: Path) -> Iterator[dict[str, Any]]:
     url = os.environ["ADF_TEST_DATABASE_URL"]
+    require_test_database(url, os.getenv("DATABASE_URL", "sqlite+pysqlite:///:memory:"))
     settings = replace(
         Settings.from_environment(),
         admin_token=secrets.token_urlsafe(32),
