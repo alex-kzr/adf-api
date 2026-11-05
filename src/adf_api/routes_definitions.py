@@ -19,6 +19,7 @@ from .definitions import (
     view,
 )
 from .errors import DomainError
+from .ledger import idempotent
 from .models import Definition, Project, Task, WorkflowVersion
 from .privacy import digest
 from .schemas import ProjectInput, TaskInput
@@ -47,13 +48,27 @@ def build_router(
             return page([view(row) for row in session.scalars(query)], limit)
 
     @router.post("/projects", status_code=201)
-    def create_project(body: ProjectInput) -> dict[str, Any]:
+    def create_project(
+        body: ProjectInput, idempotency_key: str | None = Header(None)
+    ) -> dict[str, Any]:
         with database.transaction() as session:
-            data = project_data(body.model_dump(), settings)
-            row = Project(name=data["name"], repo_path=data["repo_path"], data=data)
-            session.add(row)
-            session.flush()
-            return view(row)
+
+            def create() -> dict[str, Any]:
+                data = project_data(body.model_dump(), settings)
+                row = Project(name=data["name"], repo_path=data["repo_path"], data=data)
+                session.add(row)
+                session.flush()
+                return view(row)
+
+            if idempotency_key is None:
+                return create()
+            return idempotent(
+                session,
+                idempotency_key,
+                "admin:/api/projects",
+                body.model_dump(),
+                create,
+            )
 
     @router.get("/projects/{project_id}")
     def project(project_id: str) -> dict[str, Any]:
@@ -95,18 +110,28 @@ def build_router(
             return page([view(row) for row in session.scalars(query)], limit)
 
     @router.post("/tasks", status_code=201)
-    def create_task(body: TaskInput) -> dict[str, Any]:
+    def create_task(
+        body: TaskInput, idempotency_key: str | None = Header(None)
+    ) -> dict[str, Any]:
         with database.transaction() as session:
-            data = task_data(session, body.model_dump())
-            row = Task(
-                project_id=data["project_id"],
-                title=data["title"],
-                status=data["status"],
-                data=data,
+
+            def create() -> dict[str, Any]:
+                data = task_data(session, body.model_dump())
+                row = Task(
+                    project_id=data["project_id"],
+                    title=data["title"],
+                    status=data["status"],
+                    data=data,
+                )
+                session.add(row)
+                session.flush()
+                return view(row)
+
+            if idempotency_key is None:
+                return create()
+            return idempotent(
+                session, idempotency_key, "admin:/api/tasks", body.model_dump(), create
             )
-            session.add(row)
-            session.flush()
-            return view(row)
 
     @router.get("/tasks/{task_id}")
     def task(task_id: str) -> dict[str, Any]:
@@ -157,10 +182,20 @@ def build_router(
                 return page([view(row) for row in session.scalars(query)], limit)
 
         @router.post("/" + kind, status_code=201, name="create_" + kind)
-        def create_definition(body: dict[str, Any]) -> dict[str, Any]:
+        def create_definition(
+            body: dict[str, Any], idempotency_key: str | None = Header(None)
+        ) -> dict[str, Any]:
             with database.transaction() as session:
-                data = registry_data(kind, body, session)
-                return view(save_definition(session, kind, data))
+
+                def create() -> dict[str, Any]:
+                    data = registry_data(kind, body, session)
+                    return view(save_definition(session, kind, data))
+
+                if idempotency_key is None:
+                    return create()
+                return idempotent(
+                    session, idempotency_key, "admin:/api/" + kind, body, create
+                )
 
         @router.get("/" + kind + "/{definition_id}", name="get_" + kind)
         def definition(definition_id: str) -> dict[str, Any]:

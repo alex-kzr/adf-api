@@ -4,7 +4,7 @@ All JSON uses snake_case, UUID strings and UTC timestamps. Admin routes use the 
 
 ## Definitions
 
-GET lists return `{items,next_cursor}` with optional project_id/run_id/status filters and limit (max 200). GET detail returns the record. PATCH requires `If-Match: <revision>`.
+GET lists return `{items,next_cursor}` with optional project_id/run_id/status filters and limit (max 200). GET detail returns the record. PATCH requires `If-Match: <revision>`. POST creation of projects, tasks and registry definitions accepts an optional `Idempotency-Key`: matching retries return the original record and changed bodies with the same key are rejected. Requests without the header remain supported but are not replay-safe.
 
 - projects: `{name,repo_path,default_branch:"main",allowed_root,checks:[{id,argv,timeout_sec}],trusted:true}`. Paths must be Linux absolute beneath an allowed root; worker proves canonical path/Git validity before execution.
 - tasks: `{project_id,title,description,acceptance_criteria:[string],priority:0,status:"draft"|"ready",dependency_ids:[],expected_files:[]}`. Dependencies are same-project and acyclic. PATCH cannot manufacture running/done state.
