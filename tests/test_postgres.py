@@ -13,6 +13,7 @@ import pytest
 from conftest import TestValidator
 from fastapi.testclient import TestClient
 from sqlalchemy import select, text
+from sqlalchemy.engine import make_url
 
 from adf_api.config import Settings
 from adf_api.db import Database
@@ -25,13 +26,23 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def require_test_database(requested_url: str, actual_url: str) -> None:
+    requested = make_url(requested_url)
+    actual = make_url(actual_url)
+    if (
+        not requested.drivername.startswith("postgresql")
+        or not requested.database
+        or not requested.database.startswith("adf_api_test")
+        or actual._replace(password=None) != requested._replace(password=None)
+    ):
+        raise RuntimeError(
+            "PostgreSQL tests require the explicitly selected test database"
+        )
+
+
 @pytest.fixture
 def pg(tmp_path: Path) -> Iterator[dict[str, Any]]:
     url = os.environ["ADF_TEST_DATABASE_URL"]
-    if not url.rsplit("/", 1)[-1].startswith("adf_api_test"):
-        raise RuntimeError(
-            "PostgreSQL tests refuse a database outside the dedicated adf_api_test namespace"
-        )
     settings = replace(
         Settings.from_environment(),
         admin_token=secrets.token_urlsafe(32),
@@ -40,6 +51,7 @@ def pg(tmp_path: Path) -> Iterator[dict[str, Any]]:
         allowed_roots=("/home/adf/ai-factory",),
         artifact_root=tmp_path,
     )
+    require_test_database(url, settings.database_url)
     database = Database(settings.database_url)
     with database.transaction() as session:
         assert (
@@ -195,6 +207,34 @@ def test_postgres_concurrent_idempotency_returns_one_run(pg: dict[str, Any]) -> 
     ids = {response.json()["id"] for response in responses}
     assert len(ids) == 1
     pg["owned"].extend(ids)
+
+
+def test_postgres_concurrent_workflow_creation_reuses_one_record(
+    pg: dict[str, Any],
+) -> None:
+    from threading import Barrier
+
+    suffix = str(uuid4())
+    body = {
+        "name": "adf-test-flow-" + suffix,
+        "graph_json": {"schema_version": "1", "nodes": [], "edges": []},
+    }
+    headers = {**pg["admin"], "Idempotency-Key": "adf-test-" + suffix}
+    barrier = Barrier(8, timeout=10)
+
+    def invoke(_index: int):
+        barrier.wait()
+        return pg["client"].post("/api/workflows", headers=headers, json=body)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        responses = list(pool.map(invoke, range(8)))
+    assert all(response.status_code == 201 for response in responses)
+    assert len({response.json()["id"] for response in responses}) == 1
+    conflict = pg["client"].post(
+        "/api/workflows", headers=headers, json={**body, "name": "different"}
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["code"] == "IDEMPOTENCY_CONFLICT"
 
 
 def test_postgres_concurrent_claim_one_owner_and_epoch(pg: dict[str, Any]) -> None:
