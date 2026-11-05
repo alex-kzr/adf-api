@@ -50,6 +50,17 @@ def redact(value: Any, secrets: tuple[str, ...] = ()) -> Any:
     if isinstance(value, list):
         return [redact(v, secrets) for v in value]
     if isinstance(value, str):
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(value)
+                if isinstance(parsed, (dict, list)):
+                    sanitized = redact(parsed, secrets)
+                    if sanitized != parsed:
+                        value = json.dumps(sanitized, ensure_ascii=False)
+            except RecursionError:
+                value = '"[REDACTED]"'
+            except ValueError:
+                pass
         value = _JSON_CREDENTIAL_STRING.sub(
             lambda match: match.group(1) + "[REDACTED]", value
         )
