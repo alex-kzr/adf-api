@@ -105,3 +105,28 @@ def test_creation_idempotency_header_is_declared_optional(
         headers = schema["paths"][path]["post"]["parameters"]
         parameter = next(p for p in headers if p["name"] == "idempotency-key")
         assert parameter["in"] == "header" and parameter["required"] is False
+
+
+def test_invalid_keys_are_rejected_and_validation_failure_does_not_burn_key(
+    harness: dict[str, Any],
+) -> None:
+    client, admin = harness["client"], harness["admin"]
+    body = {
+        "name": "test",
+        "repo_path": "/home/adf/ai-factory/projects/test/repo",
+        "allowed_root": "/home/adf/ai-factory",
+        "trusted": True,
+    }
+    for key in ("", "x" * 129):
+        response = client.post(
+            "/api/projects", headers={**admin, "Idempotency-Key": key}, json=body
+        )
+        assert response.status_code == 422
+        assert response.json()["code"] == "IDEMPOTENCY_REQUIRED"
+    headers = {**admin, "Idempotency-Key": "retry-after-invalid-path"}
+    invalid = client.post(
+        "/api/projects", headers=headers, json={**body, "repo_path": "/mnt/c/invalid"}
+    )
+    assert invalid.status_code == 422 and invalid.json()["code"] == "INVALID_PATH"
+    valid = client.post("/api/projects", headers=headers, json=body)
+    assert valid.status_code == 201
