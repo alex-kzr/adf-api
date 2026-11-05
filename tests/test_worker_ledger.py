@@ -2,13 +2,14 @@
 
 import base64
 import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
 from conftest import approve
 
-from adf_api.models import Execution
+from adf_api.models import Event, Execution
 
 
 def allocation(
@@ -510,3 +511,31 @@ def test_final_cancel_closes_nodes_only_after_stopped_proof_and_replays_sse(
         json={"node_id": "dev", "attempt": 1, "status": "succeeded", "result": {}},
     )
     assert terminal_rewrite.json()["code"] == "NODE_TERMINAL"
+
+
+def test_worker_event_masks_json_encoded_credentials_before_persistence(
+    seeded: dict[str, Any],
+) -> None:
+    execution_id, lease = allocation(seeded)
+    event_id = str(uuid4())
+    payload = json.dumps({"token": "synthetic secret with spaces", "input_tokens": 7})
+    event = {
+        "event_id": event_id,
+        "sequence": 1,
+        "type": "output",
+        "payload": {"text": payload},
+    }
+    response = seeded["client"].post(
+        "/internal/executions/" + execution_id + "/events",
+        headers=seeded["worker"],
+        json={**lease, "events": [event]},
+    )
+    assert response.status_code == 200
+    assert "synthetic secret with spaces" not in response.text
+    with seeded["db"].transaction() as session:
+        saved = session.get(Event, event_id)
+        assert saved is not None
+        assert json.loads(saved.payload["text"]) == {
+            "token": "[REDACTED]",
+            "input_tokens": 7,
+        }

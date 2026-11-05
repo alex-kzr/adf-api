@@ -21,6 +21,9 @@ PRIVATE_KEYS = {
     "env",
     "environment",
 }
+_JSON_CREDENTIAL_STRING = re.compile(
+    r"(?i)([\"'](?:authorization|auth|cookie|credentials?|password|(?:client[_-]?)?secret|api[_-]?key|(?:access|refresh|id|bearer|worker)[_-]?token|token)[\"']\s*:\s*(?P<quote>[\"']))(?:\\.|(?!(?P=quote))[^\\])*(?=(?P=quote))"
+)
 PATTERNS = [
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~-]+"),
     re.compile(r"(?i)((?:password|token|api[_-]?key|secret)\s*[:=]\s*)[^\s,;]+"),
@@ -47,6 +50,9 @@ def redact(value: Any, secrets: tuple[str, ...] = ()) -> Any:
     if isinstance(value, list):
         return [redact(v, secrets) for v in value]
     if isinstance(value, str):
+        value = _JSON_CREDENTIAL_STRING.sub(
+            lambda match: match.group(1) + "[REDACTED]", value
+        )
         for secret in secrets:
             if len(secret) >= 8:
                 value = value.replace(secret, "[REDACTED]")
