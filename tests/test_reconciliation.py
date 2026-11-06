@@ -48,6 +48,9 @@ def test_known_scope_mapping(method: str, path: str, expected: str) -> None:
         ("POST", "/api/idempotency/fence"),
         ("POST", "/api/workflows/invalid/versions"),
         ("POST", "/api/runs/INVALID/pause"),
+        ("POST", "/api/runs/AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA/pause"),
+        ("POST", "/api/tasks/00000000-0000-0000-0000-000000000001/pause"),
+        ("DELETE", "/api/workflows"),
         ("PATCH", "/api/workflows/00000000-0000-0000-0000-000000000001"),
         ("POST", "/api/runs/00000000-0000-0000-0000-000000000001/plan"),
         ("POST", "/api/workflows?query=1"),
@@ -68,6 +71,13 @@ def test_fence_before_creation_and_committed_creation(harness: dict[str, Any]) -
     fence = "/api/idempotency/fence"
     request = {"method": "POST", "path": "/api/workflows", "key": "synthetic-a"}
     assert client.post(fence, json=request).status_code == 401
+    assert (
+        client.post(fence, headers=harness["worker"], json=request).status_code == 401
+    )
+    assert client.post(fence, headers=harness["orch"], json=request).status_code == 401
+    assert client.post(fence, headers=admin, json=request).json() == {
+        "status": "fenced"
+    }
     assert client.post(fence, headers=admin, json=request).json() == {
         "status": "fenced"
     }
@@ -210,6 +220,7 @@ def test_creation_scope_matches_both_orders(seeded: dict[str, Any], kind: str) -
         assert response.status_code == 200, response.text
         return response.json()
 
+    before = {row["id"] for row in client.get(logical, headers=admin).json()["items"]}
     assert fence("blocked-" + kind) == {"status": "fenced"}
     blocked = client.post(
         actual,
@@ -219,6 +230,9 @@ def test_creation_scope_matches_both_orders(seeded: dict[str, Any], kind: str) -
     assert (
         blocked.status_code == 409 and blocked.json()["code"] == "IDEMPOTENCY_CONFLICT"
     )
+    assert {
+        row["id"] for row in client.get(logical, headers=admin).json()["items"]
+    } == before
     created = client.post(
         actual,
         headers={**admin, "Idempotency-Key": "created-" + kind},
@@ -272,6 +286,10 @@ def test_run_scope_matches_both_orders(seeded: dict[str, Any], case: str) -> Non
         assert result.status_code == 200, result.text
         return result.json()
 
+    before_run = client.get(f"/api/runs/{run_id}", headers=admin).json()
+    before_runs = {
+        row["id"] for row in client.get("/api/runs", headers=admin).json()["items"]
+    }
     assert fence("blocked-" + case) == {"status": "fenced"}
     blocked = client.request(
         method, path, headers={**admin, "Idempotency-Key": "blocked-" + case}, json=body
@@ -279,6 +297,13 @@ def test_run_scope_matches_both_orders(seeded: dict[str, Any], case: str) -> Non
     assert (
         blocked.status_code == 409 and blocked.json()["code"] == "IDEMPOTENCY_CONFLICT"
     )
+    assert (
+        client.get(f"/api/runs/{run_id}", headers=admin).json()["revision"]
+        == before_run["revision"]
+    )
+    assert {
+        row["id"] for row in client.get("/api/runs", headers=admin).json()["items"]
+    } == before_runs
     created = client.request(
         method, path, headers={**admin, "Idempotency-Key": "created-" + case}, json=body
     )
