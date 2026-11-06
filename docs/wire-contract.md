@@ -155,3 +155,5 @@ Verified capsule-only native delivery, complete receipts, delivery/precommit CAS
 semantic acceptance remain unimplemented; this is an explicit M2 stop.
 
 Protected creation uses `POST /api/replay-safe/{kind}` with a required `Idempotency-Key` for projects, tasks and registry definitions. The new route shares the existing creation ledger; older APIs return 404 rather than silently accepting an unprotected replay. The frontend uses these routes for creation.
+
+`POST /api/idempotency/fence` accepts a logical method, supported route and original key. It returns `completed` when a ledger entry already exists, or `fenced` when a tombstone has committed. It refuses unknown routes. A failed or lost response is not proof of either outcome; retain the original key. PostgreSQL concurrency was tested only in an isolated instance; no UI integration or deployment is implied.

@@ -30,6 +30,7 @@ from .routes_definitions import build_router as definition_router
 from .routes_metadata import build_router as metadata_router
 from .routes_orchestrator import build_router as orchestrator_router
 from .routes_plans import build_router as plan_router
+from .routes_reconciliation import build_router as reconciliation_router
 from .routes_runtime import build_router as runtime_router
 from .routes_worker import build_router as worker_router
 
@@ -287,6 +288,7 @@ def create_app(
     app.include_router(
         definition_router(database, settings, validator or RemoteValidator(settings))
     )
+    app.include_router(reconciliation_router(database))
     app.include_router(runtime_router(database, settings))
     app.include_router(capsule_router(database))
     if human_review is not None:
