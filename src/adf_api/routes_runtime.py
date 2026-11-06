@@ -27,10 +27,10 @@ from .ledger import (
     lock_run,
     run_view,
 )
-from .models import Approval, Artifact, Audit, Event, Execution, Node, Run, Worker
+from .models import Approval, Artifact, Audit, Event, Execution, Node, Run, Worker, uid
 from .privacy import canonical
 from .routes_definitions import page
-from .schemas import DecisionInput, DecomposeInput, RunInput
+from .schemas import DecisionInput, DecomposeInput, RunInput, UnknownGitDecision
 from .source_boundary import blocked, public_node_result, source_mode
 
 
@@ -169,6 +169,44 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
 
         with database.transaction() as session:
             return execution_view(get(session, Execution, identifier(execution_id)))
+
+    @router.post("/executions/{execution_id}/acknowledge-unknown-git", status_code=202)
+    def acknowledge_unknown_git(
+        execution_id: str, body: UnknownGitDecision, idempotency_key: str | None = Header(None)
+    ) -> dict[str, Any]:
+        execution_id = identifier(execution_id)
+        with database.transaction() as session:
+            initial = get(session, Execution, execution_id)
+            run = lock_run(session, initial.run_id)
+            execution = get(session, Execution, execution_id, lock=True)
+
+            def operation() -> dict[str, Any]:
+                if source_mode(run) or execution.operation not in {"git_commit", "integrate"}:
+                    raise DomainError("INVALID_STATE", "This decision requires a legacy Git execution.")
+                if (execution.status != "uncertain" or execution.epoch != body.expected_epoch
+                        or execution.revision != body.expected_revision):
+                    raise DomainError("STALE_EVIDENCE", "The execution changed; inspect it again.")
+                if not execution.process_identity:
+                    raise DomainError("PROCESS_PROOF_REQUIRED", "Recorded supervisor identity is required.")
+                if run.status in RUN_TERMINAL and not run.cancel_requested:
+                    raise DomainError("RUN_TERMINAL", "This run can no longer be cancelled.")
+                if not run.cancel_requested:
+                    control(session, run, "cancel")
+                payload = {"epoch": execution.epoch, "execution_revision": execution.revision,
+                           "result_hash": hashlib.sha256(canonical(execution.result).encode()).hexdigest()}
+                previous = session.scalars(select(Audit).where(
+                    Audit.action == "git_unknown_acknowledged", Audit.resource_id == execution.id
+                )).all()
+                decision = next((item for item in previous if item.payload == payload), None)
+                if decision is None:
+                    decision = Audit(id=uid(), actor="admin", action="git_unknown_acknowledged",
+                                     resource_id=execution.id, payload=payload)
+                    session.add(decision)
+                    emit(session, run, "execution.git_unknown_acknowledged", {"execution_id": execution.id})
+                return {"decision_id": decision.id, "status": "pending_worker", "execution_id": execution.id}
+
+            return idempotent(session, idempotency_key, "admin:/api/executions/" + execution_id + "/acknowledge-unknown-git",
+                              body.model_dump(), operation)
 
     @router.get("/runs/{run_id}/approvals")
     def approvals(run_id: str) -> dict[str, Any]:

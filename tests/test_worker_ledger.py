@@ -246,6 +246,109 @@ def test_terminal_git_result_replay_survives_expiry(seeded: dict[str, Any]) -> N
     assert replay.status_code == 200 and replay.json() == first.json()
 
 
+def test_admin_acknowledges_unknown_git_before_worker_confirms_stop(seeded: dict[str, Any]) -> None:
+    execution_id, lease = allocation(seeded)
+    route = f"/internal/executions/{execution_id}"
+    with seeded["db"].transaction() as session:
+        row = session.get(Execution, execution_id)
+        assert row is not None
+        row.operation = "integrate"
+    identity = {"pid": 123, "start_ticks": 42, "pgid": 123, "session_id": 123, "journal_id": "fixture.json"}
+    heartbeat = seeded["client"].post(route + "/heartbeat", headers=seeded["worker"],
+                                       json={**lease, "process_identity": identity})
+    assert heartbeat.status_code == 200
+    unknown = {"error_code": "EXECUTION_UNCERTAIN"}
+    assert seeded["client"].post(route + "/result", headers=seeded["worker"],
+                                  json={**lease, "status": "uncertain", "result": unknown}).status_code == 200
+    public = seeded["client"].get(f"/api/executions/{execution_id}", headers=seeded["admin"]).json()
+    body = {"expected_epoch": lease["epoch"], "expected_revision": public["revision"],
+            "acknowledge_unknown_effect": True}
+    decision_route = f"/api/executions/{execution_id}/acknowledge-unknown-git"
+    assert seeded["client"].post(decision_route, headers=seeded["worker"], json=body).status_code == 401
+    assert seeded["client"].post(decision_route, headers={**seeded["admin"], "Idempotency-Key": "stale"},
+                                  json={**body, "expected_revision": body["expected_revision"] + 1}).status_code == 409
+    headers = {**seeded["admin"], "Idempotency-Key": "decision"}
+    first = seeded["client"].post(decision_route, headers=headers, json=body)
+    assert first.status_code == 202 and first.json()["status"] == "pending_worker"
+    assert seeded["client"].post(decision_route, headers=headers, json=body).json() == first.json()
+    fenced = seeded["client"].post(
+        "/api/idempotency/fence", headers=seeded["admin"],
+        json={"method": "POST", "path": decision_route, "key": "decision"},
+    )
+    assert fenced.status_code == 200 and fenced.json()["status"] == "completed"
+    run = seeded["client"].get(f"/api/runs/{seeded['run']['id']}", headers=seeded["admin"]).json()
+    assert run["cancel_requested"] is True
+    control_response = seeded["client"].get(route + "/control", headers=seeded["worker"], params=lease)
+    assert control_response.status_code == 200
+    assert control_response.json()["git_unknown_decision_id"] == first.json()["decision_id"]
+    proof = {**identity, "child_group_stopped": True, "worktree_lock_reacquired": True,
+             "git_unknown_decision_id": first.json()["decision_id"]}
+    denied = seeded["client"].post(route + "/reconcile", headers=seeded["worker"],
+                                  json={**lease, "process_stopped": True, "evidence": {**proof, "git_unknown_decision_id": str(uuid4())}})
+    assert denied.status_code == 409 and denied.json()["code"] == "EXECUTION_UNCERTAIN"
+    denied = seeded["client"].post(route + "/reconcile", headers=seeded["worker"],
+                                  json={**lease, "process_stopped": True, "evidence": {**proof, "child_group_stopped": False}})
+    assert denied.status_code == 409 and denied.json()["code"] == "PROCESS_PROOF_REQUIRED"
+    stopped = seeded["client"].post(route + "/reconcile", headers=seeded["worker"],
+                                    json={**lease, "process_stopped": True, "evidence": proof})
+    assert stopped.status_code == 200 and stopped.json()["status"] == "cancelled"
+    replay = seeded["client"].post(route + "/reconcile", headers=seeded["worker"],
+                                   json={**lease, "process_stopped": True, "evidence": proof})
+    assert replay.status_code == 200 and replay.json() == stopped.json()
+    final = seeded["client"].get(f"/api/executions/{execution_id}", headers=seeded["admin"]).json()
+    assert final["result"]["git_effect"] == "unknown" and final["result"]["previous_result"] == unknown
+
+
+def test_acknowledgement_cannot_resolve_changed_execution(seeded: dict[str, Any]) -> None:
+    execution_id, lease = allocation(seeded)
+    route = f"/internal/executions/{execution_id}"
+    identity = {"pid": 123, "start_ticks": 42, "pgid": 123, "session_id": 123, "journal_id": "fixture.json"}
+    with seeded["db"].transaction() as session:
+        row = session.get(Execution, execution_id)
+        assert row is not None
+        row.operation = "git_commit"
+    assert seeded["client"].post(route + "/heartbeat", headers=seeded["worker"],
+                                  json={**lease, "process_identity": identity}).status_code == 200
+    assert seeded["client"].post(route + "/result", headers=seeded["worker"],
+                                  json={**lease, "status": "uncertain", "result": {"error_code": "EXECUTION_UNCERTAIN"}}).status_code == 200
+    public = seeded["client"].get(f"/api/executions/{execution_id}", headers=seeded["admin"]).json()
+    body = {"expected_epoch": lease["epoch"], "expected_revision": public["revision"], "acknowledge_unknown_effect": True}
+    decision = seeded["client"].post(f"/api/executions/{execution_id}/acknowledge-unknown-git",
+        headers={**seeded["admin"], "Idempotency-Key": "decision"}, json=body)
+    assert decision.status_code == 202
+    with seeded["db"].transaction() as session:
+        row = session.get(Execution, execution_id)
+        assert row is not None
+        row.revision += 1
+    proof = {**identity, "child_group_stopped": True, "worktree_lock_reacquired": True,
+             "git_unknown_decision_id": decision.json()["decision_id"]}
+    response = seeded["client"].post(route + "/reconcile", headers=seeded["worker"],
+                                     json={**lease, "process_stopped": True, "evidence": proof})
+    assert response.status_code == 409 and response.json()["code"] == "EXECUTION_UNCERTAIN"
+
+
+def test_empty_uncertain_replay_preserves_pending_git_acknowledgement(seeded: dict[str, Any]) -> None:
+    execution_id, lease = allocation(seeded)
+    route = f"/internal/executions/{execution_id}"
+    identity = {"pid": 123, "start_ticks": 42, "pgid": 123, "session_id": 123, "journal_id": "fixture.json"}
+    with seeded["db"].transaction() as session:
+        row = session.get(Execution, execution_id)
+        assert row is not None
+        row.operation = "git_commit"
+    assert seeded["client"].post(route + "/heartbeat", headers=seeded["worker"],
+                                  json={**lease, "process_identity": identity}).status_code == 200
+    unknown = {**lease, "status": "uncertain", "result": {}}
+    assert seeded["client"].post(route + "/result", headers=seeded["worker"], json=unknown).status_code == 200
+    public = seeded["client"].get(f"/api/executions/{execution_id}", headers=seeded["admin"]).json()
+    body = {"expected_epoch": lease["epoch"], "expected_revision": public["revision"], "acknowledge_unknown_effect": True}
+    decision = seeded["client"].post(f"/api/executions/{execution_id}/acknowledge-unknown-git",
+        headers={**seeded["admin"], "Idempotency-Key": "decision"}, json=body)
+    assert decision.status_code == 202
+    assert seeded["client"].post(route + "/result", headers=seeded["worker"], json=unknown).status_code == 200
+    control_response = seeded["client"].get(route + "/control", headers=seeded["worker"], params=lease)
+    assert control_response.json()["git_unknown_decision_id"] == decision.json()["decision_id"]
+
+
 def test_stale_epoch_and_process_identity_denied(seeded: dict[str, Any]) -> None:
     execution_id, lease = allocation(seeded)
     route = "/internal/executions/" + execution_id

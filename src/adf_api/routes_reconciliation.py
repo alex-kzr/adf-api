@@ -25,6 +25,16 @@ def ledger_scope(method: str, path: str) -> str:
     kinds = "projects|tasks|agents|workflows|skills|tools|mcp-servers|policies"
     if method == "POST" and re.fullmatch(rf"/api/(?:{kinds}|runs)", path):
         return "admin:" + path
+    match = re.fullmatch(r"/api/executions/([^/]+)/acknowledge-unknown-git", path)
+    if method == "POST" and match:
+        raw_id = match.group(1)
+        try:
+            canonical = str(UUID(raw_id))
+        except ValueError:
+            canonical = ""
+        if raw_id != canonical:
+            raise DomainError("UNSUPPORTED_RECONCILIATION", "A canonical ID is required.", 422)
+        return "admin:" + path
     match = re.fullmatch(
         r"/api/(tasks|runs|approvals)/([^/]+)/(decompose|pause|resume|cancel|resolution|decision|plan)",
         path,

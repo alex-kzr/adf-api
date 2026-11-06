@@ -62,6 +62,18 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
         ):
             lease(session, run, execution, worker_id, epoch, allow_terminal=True)
 
+    def valid_git_decision(session: Session, run: Run, execution: Execution, decision_id: str) -> bool:
+        decision = session.get(Audit, decision_id)
+        return bool(
+            decision and decision.actor == "admin" and decision.action == "git_unknown_acknowledged"
+            and decision.resource_id == execution.id and run.cancel_requested
+            and decision.payload == {
+                "epoch": execution.epoch,
+                "execution_revision": execution.revision,
+                "result_hash": hashlib.sha256(canonical(execution.result).encode()).hexdigest(),
+            }
+        )
+
     @router.post("/workers/register")
     def register(body: WorkerInput) -> dict[str, Any]:
         if any(root not in settings.allowed_roots for root in body.allowed_roots):
@@ -278,13 +290,27 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
     ) -> dict[str, Any]:
         with database.transaction() as session:
             run, execution = records(session, execution_id)
-            lease(session, run, execution, worker_id, epoch, allow_terminal=True)
+            git_uncertain = (not source_mode(run) and execution.status == "uncertain"
+                             and execution.operation in {"git_commit", "integrate"})
+            lease(session, run, execution, worker_id, epoch, allow_terminal=True, allow_expired=git_uncertain)
+            decision_id = None
+            if git_uncertain:
+                decisions = session.scalars(select(Audit).where(
+                    Audit.action == "git_unknown_acknowledged", Audit.resource_id == execution.id
+                )).all()
+                decision_id = next((item.id for item in decisions if valid_git_decision(session, run, execution, item.id)), None)
+            acknowledged_terminal = (execution.status == "cancelled" and
+                                     execution.result.get("reason") == "USER_ACKNOWLEDGED_UNKNOWN_GIT")
+            if acknowledged_terminal:
+                decision_id = execution.result.get("decision_id")
             return {
                 "status": execution.status,
                 "pause_requested": run.pause_requested,
                 "cancel_requested": run.cancel_requested
                 or execution.status == "uncertain",
                 "lease_expires_at": execution.lease_expires_at,
+                "git_unknown_decision_id": decision_id,
+                "git_unknown_terminal": acknowledged_terminal,
             }
 
     @router.post("/executions/{execution_id}/events")
@@ -374,18 +400,18 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                         "EXECUTION_UNCERTAIN",
                         "A late result cannot resolve an unknown Git effect.",
                     )
-                if execution.result:
-                    if execution.result != payload:
-                        raise DomainError(
-                            "IDEMPOTENCY_CONFLICT",
-                            "An uncertain Git result cannot be replaced.",
-                        )
+                if execution.result == payload:
                     return {
                         "persisted": True,
                         "terminal": False,
                         "execution_id": execution.id,
                         "status": execution.status,
                     }
+                if execution.result:
+                    raise DomainError(
+                        "IDEMPOTENCY_CONFLICT",
+                        "An uncertain Git result cannot be replaced.",
+                    )
             if (
                 status in {"cancelled", "failed"}
                 and execution.process_identity
@@ -483,16 +509,32 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                     "Every child process group must be confirmed stopped.",
                 )
             if execution.status in TERMINAL:
+                if execution.result.get("reason") == "USER_ACKNOWLEDGED_UNKNOWN_GIT":
+                    return {"persisted": True, "terminal": True, "status": execution.status,
+                            "git_effect": "unknown", "decision_id": execution.result.get("decision_id")}
                 return {"persisted": True, "terminal": True, "status": execution.status}
             if (
                 not source_mode(run)
                 and execution.status == "uncertain"
                 and execution.operation in {"git_commit", "integrate"}
             ):
-                raise DomainError(
-                    "EXECUTION_UNCERTAIN",
-                    "Stopped process evidence alone cannot resolve an unknown Git effect.",
-                )
+                decision_id = proof.get("git_unknown_decision_id")
+                if (not isinstance(decision_id, str) or not execution.process_identity
+                        or not valid_git_decision(session, run, execution, decision_id)):
+                    raise DomainError(
+                        "EXECUTION_UNCERTAIN",
+                        "Stopped process evidence alone cannot resolve an unknown Git effect.",
+                    )
+                prior_result = execution.result
+                execution.status = "cancelled"
+                execution.result = {"reason": "USER_ACKNOWLEDGED_UNKNOWN_GIT", "process_stopped": True,
+                                    "git_effect": "unknown", "previous_result": prior_result,
+                                    "decision_id": decision_id}
+                execution.revision += 1
+                emit(session, run, "execution.git_unknown_cancelled",
+                     {"execution_id": execution.id, "decision_id": decision_id})
+                return {"persisted": True, "terminal": True, "status": execution.status,
+                        "git_effect": "unknown", "decision_id": decision_id}
             execution.status = "cancelled" if run.cancel_requested else "failed"
             execution.result = {
                 "reason": "SUPERVISOR_RECONCILED",

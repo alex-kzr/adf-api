@@ -382,6 +382,12 @@ class ReconcileInput(LeaseInput):
     evidence: dict[str, Any]
 
 
+class UnknownGitDecision(Input):
+    expected_epoch: int = Field(ge=1)
+    expected_revision: int = Field(ge=1)
+    acknowledge_unknown_effect: Literal[True]
+
+
 class CapsuleMetadata(Input):
     protocol: Literal["source-capsule-v1"]
     capsule_id: str

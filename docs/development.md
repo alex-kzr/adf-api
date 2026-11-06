@@ -10,6 +10,8 @@ Every writing dispatch requires an unexpired human grant binding the current gra
 
 PostgreSQL is the deployment authority. SQLite is used only for isolated HTTP/fault fixtures; it is not concurrency evidence. Lock reads refresh the SQLAlchemy identity map after waiting, with Project -> Run -> Execution/Task ordering. Monotonic cancellation, uncertain expired leases, process reconciliation, exact terminal replay and outbox reconstruction survive transport retries. An expired lease never authorizes another live CLI.
 
+For an uncertain legacy Git execution, an administrator may explicitly acknowledge that its effect remains unknown and request the run to stop. The decision is bound to the execution revision, lease epoch and current result hash, and recorded in audit history. It is pending until the same worker confirms its recorded supervisor and child processes stopped while holding the worktree lock. Reconciliation then records a cancelled execution with `git_effect: unknown` and preserves the previous result. This is not a successful Git outcome, cleanup, or permission to repeat work. Stale decisions, missing process identity and source-capsule executions are refused; an unknown or unacknowledged effect remains uncertain.
+
 Tests/review/local commit bind the requested exact tree. Integration must include the complete selected accepted commit set, apply each delta once and pass every registered check on the final tree. Completion cannot mark omitted child tasks done. Conflict resolution requires a separate exact-tree approval and explicit resume.
 
 ## Configuration and startup
