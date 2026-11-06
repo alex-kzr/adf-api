@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
+import pytest
 from conftest import approve
 
 from adf_api.models import Event, Execution
@@ -141,6 +142,32 @@ def test_expired_lease_is_uncertain_and_cannot_reassign(seeded: dict[str, Any]) 
         .status_code
         == 200
     )
+
+
+@pytest.mark.parametrize("operation", ["git_commit", "integrate"])
+def test_uncertain_git_effect_cannot_be_resolved_by_process_death_alone(
+    seeded: dict[str, Any], operation: str
+) -> None:
+    execution_id, lease = allocation(seeded)
+    route = "/internal/executions/" + execution_id
+    with seeded["db"].transaction() as session:
+        row = session.get(Execution, execution_id)
+        assert row is not None
+        row.operation = operation
+    response = seeded["client"].post(
+        route + "/result", headers=seeded["worker"],
+        json={**lease, "status": "uncertain", "result": {"error_code": "EXECUTION_UNCERTAIN"}},
+    )
+    assert response.status_code == 200 and response.json()["terminal"] is False
+    response = seeded["client"].post(
+        route + "/reconcile", headers=seeded["worker"],
+        json={**lease, "process_stopped": True, "evidence": {
+            "journal_id": "execution-journal", "worktree_lock_reacquired": True,
+        }},
+    )
+    assert response.status_code == 409 and response.json()["code"] == "EXECUTION_UNCERTAIN"
+    with seeded["db"].transaction() as session:
+        assert session.get(Execution, execution_id).status == "uncertain"
 
 
 def test_stale_epoch_and_process_identity_denied(seeded: dict[str, Any]) -> None:

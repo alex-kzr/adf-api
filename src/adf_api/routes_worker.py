@@ -452,6 +452,15 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 )
             if execution.status in TERMINAL:
                 return {"persisted": True, "terminal": True, "status": execution.status}
+            if (
+                not source_mode(run)
+                and execution.status == "uncertain"
+                and execution.operation in {"git_commit", "integrate"}
+            ):
+                raise DomainError(
+                    "EXECUTION_UNCERTAIN",
+                    "Stopped process evidence alone cannot resolve an unknown Git effect.",
+                )
             execution.status = "cancelled" if run.cancel_requested else "failed"
             execution.result = {
                 "reason": "SUPERVISOR_RECONCILED",
