@@ -86,6 +86,34 @@ def instant(value: str) -> datetime:
     return result.astimezone(UTC)
 
 
+def _idempotency_slot(session: Session, key: str | None, scope: str) -> str:
+    """Lock the same ledger slot for a command and a reconciliation attempt."""
+    if not key or len(key) > 128:
+        raise DomainError(
+            "IDEMPOTENCY_REQUIRED", "A bounded Idempotency-Key header is required.", 422
+        )
+    storage_key = scope + ":" + key
+    if session.get_bind().dialect.name == "postgresql":
+        lock = int(digest(storage_key)[:15], 16)
+        session.execute(text("SELECT pg_advisory_xact_lock(:lock)"), {"lock": lock})
+    return storage_key
+
+
+def fence_idempotency(session: Session, key: str | None, scope: str) -> str:
+    """Reserve an unused slot, or report a committed command; caller commits transaction.
+
+    PostgreSQL is the concurrency authority. This helper is not an HTTP endpoint.
+    """
+    storage_key = _idempotency_slot(session, key, scope)
+    previous = session.get(Idempotency, storage_key)
+    if previous is not None:
+        return "fenced" if previous.request_hash == "FENCED" else "completed"
+    # A non-hex marker cannot equal the SHA-256 request hashes used by idempotent().
+    session.add(Idempotency(key=storage_key, request_hash="FENCED", response={}))
+    session.flush()
+    return "fenced"
+
+
 def idempotent(
     session: Session,
     key: str | None,
@@ -93,14 +121,7 @@ def idempotent(
     body: Any,
     operation: Callable[[], dict[str, Any]],
 ) -> dict[str, Any]:
-    if not key or len(key) > 128:
-        raise DomainError(
-            "IDEMPOTENCY_REQUIRED", "A bounded Idempotency-Key header is required.", 422
-        )
-    storage_key, request_hash = scope + ":" + key, digest(body)
-    if session.bind is not None and session.bind.dialect.name == "postgresql":
-        lock = int(digest(storage_key)[:15], 16)
-        session.execute(text("SELECT pg_advisory_xact_lock(:lock)"), {"lock": lock})
+    storage_key, request_hash = _idempotency_slot(session, key, scope), digest(body)
     previous = session.get(Idempotency, storage_key)
     if previous:
         if previous.request_hash != request_hash:
