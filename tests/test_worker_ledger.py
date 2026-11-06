@@ -170,6 +170,37 @@ def test_uncertain_git_effect_cannot_be_resolved_by_process_death_alone(
         assert session.get(Execution, execution_id).status == "uncertain"
 
 
+@pytest.mark.parametrize("operation", ["git_commit", "integrate"])
+def test_uncertain_git_rejects_late_terminal_result_and_allows_exact_replay(
+    seeded: dict[str, Any], operation: str
+) -> None:
+    execution_id, lease = allocation(seeded)
+    route = "/internal/executions/" + execution_id + "/result"
+    with seeded["db"].transaction() as session:
+        row = session.get(Execution, execution_id)
+        assert row is not None
+        row.operation = operation
+    body = {**lease, "status": "uncertain", "result": {"error_code": "EXECUTION_UNCERTAIN"}}
+    first = seeded["client"].post(route, headers=seeded["worker"], json=body)
+    replay = seeded["client"].post(route, headers=seeded["worker"], json=body)
+    assert first.status_code == replay.status_code == 200
+    assert first.json() == replay.json() and replay.json()["terminal"] is False
+    for status in ("failed", "cancelled"):
+        response = seeded["client"].post(
+            route, headers=seeded["worker"],
+            json={**lease, "status": status, "result": {"process_stopped": True}},
+        )
+        assert response.status_code == 409 and response.json()["code"] == "EXECUTION_UNCERTAIN"
+    changed = seeded["client"].post(
+        route, headers=seeded["worker"],
+        json={**lease, "status": "uncertain", "result": {"error_code": "OTHER"}},
+    )
+    assert changed.status_code == 409 and changed.json()["code"] == "IDEMPOTENCY_CONFLICT"
+    with seeded["db"].transaction() as session:
+        row = session.get(Execution, execution_id)
+        assert row is not None and row.status == "uncertain" and row.result == body["result"]
+
+
 def test_stale_epoch_and_process_identity_denied(seeded: dict[str, Any]) -> None:
     execution_id, lease = allocation(seeded)
     route = "/internal/executions/" + execution_id

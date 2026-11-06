@@ -356,6 +356,28 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                     "status": execution.status,
                 }
             if (
+                not source_mode(run)
+                and execution.status == "uncertain"
+                and execution.operation in {"git_commit", "integrate"}
+            ):
+                if status != "uncertain":
+                    raise DomainError(
+                        "EXECUTION_UNCERTAIN",
+                        "A late result cannot resolve an unknown Git effect.",
+                    )
+                if execution.result:
+                    if execution.result != payload:
+                        raise DomainError(
+                            "IDEMPOTENCY_CONFLICT",
+                            "An uncertain Git result cannot be replaced.",
+                        )
+                    return {
+                        "persisted": True,
+                        "terminal": False,
+                        "execution_id": execution.id,
+                        "status": execution.status,
+                    }
+            if (
                 status in {"cancelled", "failed"}
                 and execution.process_identity
                 and payload.get("process_stopped") is not True
