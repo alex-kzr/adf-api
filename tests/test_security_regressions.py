@@ -688,3 +688,223 @@ def test_manual_graph_child_scope_survives_test_dispatch_without_plan(
         request={**request, "allowed_write_paths": ["src/root.py", *child_paths]},
     )
     assert widened.status_code == 403 and widened.json()["code"] == "WRITE_SCOPE_DENIED"
+
+
+def test_real_child_commit_dispatch_retains_task_and_warns(seeded):
+    client, admin = seeded["client"], seeded["admin"]
+
+    def post(path, body, headers=admin):
+        response = client.post(path, headers=headers, json=body)
+        assert response.status_code in (200, 201), (
+            path,
+            response.status_code,
+            response.text,
+        )
+        return response.json()
+
+    root = post(
+        "/api/tasks",
+        {
+            "project_id": seeded["project"]["id"],
+            "title": "Parent",
+            "expected_files": ["src/root.py"],
+            "status": "ready",
+        },
+    )
+    child = post(
+        "/api/tasks",
+        {
+            "project_id": seeded["project"]["id"],
+            "parent_id": root["id"],
+            "title": "Child",
+            "expected_files": ["src/child.py"],
+            "status": "ready",
+        },
+    )
+    graph = {
+        "nodes": [
+            {"id": "start", "type": "start", "config": {}},
+            {
+                "id": "child",
+                "type": "agent_task",
+                "config": {"task_id": child["id"], "expected_files": ["src/child.py"]},
+            },
+            {"id": "end", "type": "end", "config": {}},
+        ],
+        "edges": [
+            {"source": "start", "target": "child"},
+            {"source": "child", "target": "end"},
+        ],
+    }
+    workflow = post("/api/workflows", {"name": "Child workflow", "graph_json": graph})
+    version = post("/api/workflows/" + workflow["id"] + "/versions", {})
+    body = {
+        **seeded["run_body"],
+        "task_id": root["id"],
+        "workflow_version_id": version["id"],
+    }
+    response = client.post(
+        "/api/runs", headers={**admin, "Idempotency-Key": str(uuid4())}, json=body
+    )
+    assert response.status_code == 201, response.text
+    seeded["run"] = response.json()
+    approve(seeded)
+    post(
+        "/internal/workers/register",
+        {
+            "worker_id": "child-worker",
+            "capabilities": {"mock": {"ready": True}},
+            "allowed_roots": ["/home/adf/ai-factory"],
+        },
+        seeded["worker"],
+    )
+    tree = "b" * 40
+
+    def execute(operation, node, request, result):
+        created = dispatch(
+            seeded,
+            operation=operation,
+            node_id=node,
+            task_id=child["id"],
+            request=request,
+        )
+        assert created.status_code == 201, created.text
+        eid = created.json()["id"]
+        assert created.json()["request"]["task_id"] == child["id"]
+        lease = post(
+            "/internal/executions/" + eid + "/claim",
+            {"worker_id": "child-worker"},
+            seeded["worker"],
+        )
+        delivered = client.post(
+            "/internal/executions/" + eid + "/result",
+            headers=seeded["worker"],
+            json={
+                "worker_id": "child-worker",
+                "epoch": lease["epoch"],
+                "status": "succeeded",
+                "result": result,
+            },
+        )
+        assert delivered.status_code == 200, delivered.text
+        return eid
+
+    target = execute(
+        "agent_task", "child", {}, {"tree_sha": tree, "process_stopped": True}
+    )
+    request = {"target_execution_id": target, "tree_sha": tree}
+    execute(
+        "test",
+        "child-test",
+        request,
+        {
+            "tree_sha": tree,
+            "process_stopped": True,
+            "test_results": [
+                {
+                    "check_id": "unit",
+                    "status": "passed",
+                    "exit_code": 0,
+                    "tree_sha": tree,
+                }
+            ],
+        },
+    )
+    reviewer = seeded["agents"]["Reviewer"]["id"]
+    developer = seeded["agents"]["Developer"]["id"]
+    execute(
+        "review",
+        "child-review",
+        request,
+        {
+            "tree_sha": tree,
+            "process_stopped": True,
+            "review": {
+                "approved": True,
+                "tree_sha": tree,
+                "reviewer_id": reviewer,
+                "developer_id": developer,
+            },
+        },
+    )
+    created = dispatch(
+        seeded,
+        operation="git_commit",
+        node_id="child-commit",
+        task_id=child["id"],
+        request=request,
+    )
+    assert created.status_code == 201, created.text
+    eid = created.json()["id"]
+    assert created.json()["request"]["task_id"] == child["id"]
+    lease = post(
+        "/internal/executions/" + eid + "/claim",
+        {"worker_id": "child-worker"},
+        seeded["worker"],
+    )
+    identity = {
+        "pid": 321,
+        "start_ticks": 12,
+        "pgid": 321,
+        "session_id": 321,
+        "journal_id": "fixture.json",
+    }
+    post(
+        "/internal/executions/" + eid + "/heartbeat",
+        {
+            "worker_id": "child-worker",
+            "epoch": lease["epoch"],
+            "process_identity": identity,
+        },
+        seeded["worker"],
+    )
+    post(
+        "/internal/executions/" + eid + "/result",
+        {
+            "worker_id": "child-worker",
+            "epoch": lease["epoch"],
+            "status": "uncertain",
+            "result": {"reason": "unknown"},
+        },
+        seeded["worker"],
+    )
+    execution = client.get("/api/executions/" + eid, headers=admin).json()
+    decision = client.post(
+        "/api/executions/" + eid + "/acknowledge-unknown-git",
+        headers={**admin, "Idempotency-Key": str(uuid4())},
+        json={
+            "expected_epoch": lease["epoch"],
+            "expected_revision": execution["revision"],
+            "acknowledge_unknown_effect": True,
+        },
+    )
+    assert decision.status_code == 202, decision.text
+    proof = {
+        **identity,
+        "child_group_stopped": True,
+        "worktree_lock_reacquired": True,
+        "git_unknown_decision_id": decision.json()["decision_id"],
+    }
+    post(
+        "/internal/executions/" + eid + "/reconcile",
+        {
+            "worker_id": "child-worker",
+            "epoch": lease["epoch"],
+            "process_stopped": True,
+            "evidence": proof,
+        },
+        seeded["worker"],
+    )
+    post(
+        "/internal/runs/" + seeded["run"]["id"] + "/transition",
+        {"status": "cancelled"},
+        seeded["orch"],
+    )
+    later = client.post(
+        "/api/runs",
+        headers={**admin, "Idempotency-Key": str(uuid4())},
+        json={**body, "task_id": child["id"]},
+    )
+    assert later.status_code == 409 and later.json()["code"] == "UNKNOWN_GIT_EFFECT", (
+        later.text
+    )
