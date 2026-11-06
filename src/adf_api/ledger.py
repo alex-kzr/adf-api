@@ -416,6 +416,22 @@ def create_run(session: Session, data: RunInput, mode: str = "execution") -> Run
         select(Run).where(Run.task_id == task.id, Run.status.not_in(RUN_TERMINAL))
     ):
         raise DomainError("RUN_ACTIVE", "The task already has an active run.")
+    unknown_git = [
+        {"run_id": execution.run_id, "execution_id": execution.id,
+         "revision": execution.revision, "result_hash": digest(execution.result)}
+        for execution in session.scalars(
+            select(Execution).join(Run, Execution.run_id == Run.id)
+            .where(Run.task_id == task.id, Execution.operation.in_(["git_commit", "integrate"]))
+            .order_by(Execution.id)
+        )
+        if execution.status == "uncertain" or execution.result.get("git_effect") == "unknown"
+    ]
+    if mode == "execution" and unknown_git and data.unknown_git_ack != digest(unknown_git):
+        raise DomainError(
+            "UNKNOWN_GIT_EFFECT",
+            "An earlier run has an unknown Git effect. Inspect its preserved worktree before replacement work.",
+            details={"ack": digest(unknown_git), "run_ids": sorted({item["run_id"] for item in unknown_git})},
+        )
     workflow = (
         get(session, WorkflowVersion, identifier(data.workflow_version_id))
         if data.workflow_version_id
@@ -621,6 +637,7 @@ def create_run(session: Session, data: RunInput, mode: str = "execution") -> Run
         "dependency_hash": digest(external_dependencies),
         "task_snapshots": task_snapshots,
         "mode": mode,
+        **({"acknowledged_unknown_git": unknown_git} if unknown_git and mode == "execution" else {}),
         "task": view(task),
         "project": view(project),
         "workflow_version": view(workflow) if workflow else None,

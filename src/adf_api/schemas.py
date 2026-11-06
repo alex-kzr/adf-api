@@ -221,6 +221,7 @@ class ReviewContextSelection(Input):
 
 class RunInput(Input):
     task_id: str
+    unknown_git_ack: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     workflow_version_id: str | None = None
     agent_config_version_id: str | None = None
     policy_id: str | None = None
@@ -245,6 +246,8 @@ class RunInput(Input):
 
     def command_payload(self) -> dict[str, Any]:
         result = self.model_dump()
+        if self.unknown_git_ack is None:
+            result.pop("unknown_git_ack", None)
         if self.review_protocol == "legacy-v1":
             for field in (
                 "review_protocol",

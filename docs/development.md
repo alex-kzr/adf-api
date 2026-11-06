@@ -67,3 +67,5 @@ See the [implemented protocol and module checks](../../../docs/human-review-offl
 ## Human-review storage and queue source wiring
 
 See the [source implementation, concrete adapters and qualification limits](../../../docs/human-review-wiring-checkpoint.md). Explicit constructor composition remains disabled by default. No installation, authorization change, native provider start or readiness is implied.
+
+A new execution run for a task with an earlier uncertain Git operation, including one stopped with an unknown effect, is refused until the caller acknowledges the current set of affected executions. The conflict identifies the earlier run IDs and supplies a digest bound to their IDs, revisions and result hashes; changed evidence requires a fresh acknowledgement. The new run snapshot records the acknowledged evidence. This is a warning and explicit decision, not proof that Git effects were resolved or a cross-task worktree safety guarantee. Planning remains separate.
