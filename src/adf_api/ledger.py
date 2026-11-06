@@ -421,7 +421,11 @@ def create_run(session: Session, data: RunInput, mode: str = "execution") -> Run
          "revision": execution.revision, "result_hash": digest(execution.result)}
         for execution in session.scalars(
             select(Execution).join(Run, Execution.run_id == Run.id)
-            .where(Run.task_id == task.id, Execution.operation.in_(["git_commit", "integrate"]))
+            .where(
+                Run.project_id == task.project_id,
+                (Run.task_id == task.id) | (Execution.request["task_id"].as_string() == task.id),
+                Execution.operation.in_(["git_commit", "integrate"]),
+            )
             .order_by(Execution.id)
         )
         if execution.status == "uncertain" or execution.result.get("git_effect") == "unknown"

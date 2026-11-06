@@ -781,3 +781,40 @@ def test_new_run_after_unknown_git_stop_requires_task_reset(seeded):
     assert stale.json()['details']['ack'] != details['ack']
     accepted = client.post('/api/runs', headers={**seeded['admin'], 'Idempotency-Key': str(uuid4())}, json={**seeded['run_body'], 'unknown_git_ack': stale.json()['details']['ack']})
     assert accepted.status_code == 201, accepted.text
+
+
+def test_child_task_in_earlier_run_warns_before_replacement(seeded):
+    client = seeded['client']
+    child = client.post('/api/tasks', headers=seeded['admin'], json={'project_id': seeded['project']['id'], 'parent_id': seeded['task']['id'], 'title': 'Synthetic child', 'description': 'Synthetic child task', 'expected_files': ['src/a.py'], 'status': 'ready'})
+    assert child.status_code == 201, child.text
+    child_id = child.json()['id']
+    execution_id, lease = allocation(seeded)
+    route = '/internal/executions/' + execution_id
+    identity = {'pid': 321, 'start_ticks': 12, 'pgid': 321, 'session_id': 321, 'journal_id': 'review.json'}
+    with seeded['db'].transaction() as session:
+        row = session.get(Execution, execution_id)
+        row.operation = 'git_commit'
+        row.request = {**row.request, 'task_id': child_id}
+    assert client.post(route + '/heartbeat', headers=seeded['worker'], json={**lease, 'process_identity': identity}).status_code == 200
+    assert client.post(route + '/result', headers=seeded['worker'], json={**lease, 'status': 'uncertain', 'result': {'reason': 'unknown'}}).status_code == 200
+    execution = client.get('/api/executions/' + execution_id, headers=seeded['admin']).json()
+    decision = client.post('/api/executions/' + execution_id + '/acknowledge-unknown-git', headers={**seeded['admin'], 'Idempotency-Key': str(uuid4())}, json={'expected_epoch': lease['epoch'], 'expected_revision': execution['revision'], 'acknowledge_unknown_effect': True})
+    assert decision.status_code == 202
+    proof = {**identity, 'child_group_stopped': True, 'worktree_lock_reacquired': True, 'git_unknown_decision_id': decision.json()['decision_id']}
+    assert client.post(route + '/reconcile', headers=seeded['worker'], json={**lease, 'process_stopped': True, 'evidence': proof}).status_code == 200
+    stopped = client.post('/internal/runs/' + seeded['run']['id'] + '/transition', headers=seeded['orch'], json={'status': 'cancelled'})
+    assert stopped.status_code == 200, stopped.text
+    response = client.post('/api/runs', headers={**seeded['admin'], 'Idempotency-Key': str(uuid4())}, json={**seeded['run_body'], 'task_id': child_id})
+    assert response.status_code == 409 and response.json()['code'] == 'UNKNOWN_GIT_EFFECT', response.text
+    acknowledgement = response.json()['details']['ack']
+    unrelated = client.post('/api/tasks', headers=seeded['admin'], json={'project_id': seeded['project']['id'], 'title': 'Unrelated synthetic task', 'description': 'Different task', 'expected_files': ['src/b.py'], 'status': 'ready'})
+    assert unrelated.status_code == 201, unrelated.text
+    other = client.post('/api/runs', headers={**seeded['admin'], 'Idempotency-Key': str(uuid4())}, json={**seeded['run_body'], 'task_id': unrelated.json()['id']})
+    assert other.status_code == 201, other.text
+    with seeded['db'].transaction() as session:
+        session.get(Execution, execution_id).revision += 1
+    retry = client.post('/api/runs', headers={**seeded['admin'], 'Idempotency-Key': str(uuid4())}, json={**seeded['run_body'], 'task_id': child_id, 'unknown_git_ack': acknowledgement})
+    assert retry.status_code == 409 and retry.json()['code'] == 'UNKNOWN_GIT_EFFECT'
+    assert retry.json()['details']['ack'] != acknowledgement
+    accepted = client.post('/api/runs', headers={**seeded['admin'], 'Idempotency-Key': str(uuid4())}, json={**seeded['run_body'], 'task_id': child_id, 'unknown_git_ack': retry.json()['details']['ack']})
+    assert accepted.status_code == 201, accepted.text
