@@ -54,6 +54,14 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
         run = lock_run(session, execution.run_id)
         return run, get(session, Execution, execution_id, lock=True)
 
+    def fence_expired_git(session: Session, run: Run, execution: Execution, worker_id: str, epoch: int) -> None:
+        if (
+            not source_mode(run)
+            and execution.operation in {"git_commit", "integrate"}
+            and execution.status not in TERMINAL | {"uncertain"}
+        ):
+            lease(session, run, execution, worker_id, epoch, allow_terminal=True)
+
     @router.post("/workers/register")
     def register(body: WorkerInput) -> dict[str, Any]:
         if any(root not in settings.allowed_roots for root in body.allowed_roots):
@@ -327,6 +335,7 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 allow_terminal=True,
                 allow_expired=body.status in {"failed", "cancelled", "uncertain"},
             )
+            fence_expired_git(session, run, execution, body.worker_id, body.epoch)
             payload = (
                 essential(body.result, execution)
                 if source_mode(run)
@@ -441,6 +450,7 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 allow_expired=True,
                 allow_terminal=True,
             )
+            fence_expired_git(session, run, execution, body.worker_id, body.epoch)
             proof = source_proof(body.evidence) if source_mode(run) else body.evidence
             if (
                 not body.process_stopped

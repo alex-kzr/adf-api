@@ -201,6 +201,51 @@ def test_uncertain_git_rejects_late_terminal_result_and_allows_exact_replay(
         assert row is not None and row.status == "uncertain" and row.result == body["result"]
 
 
+@pytest.mark.parametrize("operation", ["git_commit", "integrate"])
+@pytest.mark.parametrize("route_name", ["result", "reconcile"])
+def test_expired_git_is_marked_uncertain_before_late_mutation(
+    seeded: dict[str, Any], operation: str, route_name: str
+) -> None:
+    execution_id, lease = allocation(seeded)
+    with seeded["db"].transaction() as session:
+        row = session.get(Execution, execution_id)
+        assert row is not None
+        row.operation = operation
+        row.lease_expires_at = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    body = (
+        {**lease, "status": "failed", "result": {"process_stopped": True}}
+        if route_name == "result"
+        else {**lease, "process_stopped": True, "evidence": {
+            "journal_id": "synthetic", "worktree_lock_reacquired": True,
+        }}
+    )
+    response = seeded["client"].post(
+        f"/internal/executions/{execution_id}/{route_name}", headers=seeded["worker"], json=body
+    )
+    assert response.status_code == 409 and response.json()["code"] == "EXECUTION_UNCERTAIN"
+    with seeded["db"].transaction() as session:
+        row = session.get(Execution, execution_id)
+        assert row is not None and row.status == "uncertain"
+
+
+def test_terminal_git_result_replay_survives_expiry(seeded: dict[str, Any]) -> None:
+    execution_id, lease = allocation(seeded)
+    route = f"/internal/executions/{execution_id}/result"
+    with seeded["db"].transaction() as session:
+        row = session.get(Execution, execution_id)
+        assert row is not None
+        row.operation = "git_commit"
+    body = {**lease, "status": "failed", "result": {"process_stopped": True}}
+    first = seeded["client"].post(route, headers=seeded["worker"], json=body)
+    assert first.status_code == 200 and first.json()["terminal"] is True
+    with seeded["db"].transaction() as session:
+        row = session.get(Execution, execution_id)
+        assert row is not None
+        row.lease_expires_at = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    replay = seeded["client"].post(route, headers=seeded["worker"], json=body)
+    assert replay.status_code == 200 and replay.json() == first.json()
+
+
 def test_stale_epoch_and_process_identity_denied(seeded: dict[str, Any]) -> None:
     execution_id, lease = allocation(seeded)
     route = "/internal/executions/" + execution_id
