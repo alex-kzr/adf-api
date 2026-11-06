@@ -70,6 +70,12 @@ def build_router(
                 create,
             )
 
+    @router.post("/replay-safe/projects", status_code=201)
+    def create_project_replay_safe(
+        body: ProjectInput, idempotency_key: str = Header(...)
+    ) -> dict[str, Any]:
+        return create_project(body, idempotency_key)
+
     @router.get("/projects/{project_id}")
     def project(project_id: str) -> dict[str, Any]:
         with database.transaction() as session:
@@ -132,6 +138,12 @@ def build_router(
             return idempotent(
                 session, idempotency_key, "admin:/api/tasks", body.model_dump(), create
             )
+
+    @router.post("/replay-safe/tasks", status_code=201)
+    def create_task_replay_safe(
+        body: TaskInput, idempotency_key: str = Header(...)
+    ) -> dict[str, Any]:
+        return create_task(body, idempotency_key)
 
     @router.get("/tasks/{task_id}")
     def task(task_id: str) -> dict[str, Any]:
@@ -196,6 +208,14 @@ def build_router(
                 return idempotent(
                     session, idempotency_key, "admin:/api/" + kind, body, create
                 )
+
+        @router.post(
+            "/replay-safe/" + kind, status_code=201, name="create_replay_safe_" + kind
+        )
+        def create_definition_replay_safe(
+            body: dict[str, Any], idempotency_key: str = Header(...)
+        ) -> dict[str, Any]:
+            return create_definition(body, idempotency_key)
 
         @router.get("/" + kind + "/{definition_id}", name="get_" + kind)
         def definition(definition_id: str) -> dict[str, Any]:

@@ -153,3 +153,5 @@ Destructive downgrade is refused. API readiness requires that schema marker and
 continues to report `runtime_ready:false`. M1 issues no send attempt or commit permit.
 Verified capsule-only native delivery, complete receipts, delivery/precommit CAS and
 semantic acceptance remain unimplemented; this is an explicit M2 stop.
+
+Protected creation uses `POST /api/replay-safe/{kind}` with a required `Idempotency-Key` for projects, tasks and registry definitions. The new route shares the existing creation ledger; older APIs return 404 rather than silently accepting an unprotected replay. The frontend uses these routes for creation.

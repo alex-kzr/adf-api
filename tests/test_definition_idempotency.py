@@ -1,6 +1,27 @@
 from typing import Any
 
 
+def test_replay_safe_creation_requires_key_and_shares_ledger(harness: dict[str, Any]) -> None:
+    client, admin = harness["client"], harness["admin"]
+    body = {"name": "one", "graph_json": {"schema_version": "1", "nodes": [], "edges": []}}
+    path = "/api/replay-safe/workflows"
+    assert client.post(path, headers=admin, json=body).status_code == 422
+    headers = {**admin, "Idempotency-Key": "safe-create"}
+    first = client.post(path, headers=headers, json=body)
+    replay = client.post("/api/workflows", headers=headers, json=body)
+    assert first.status_code == replay.status_code == 201
+    assert first.json()["id"] == replay.json()["id"]
+    assert len(client.get("/api/workflows", headers=admin).json()["items"]) == 1
+
+
+def test_replay_safe_creation_contract_requires_keys(harness: dict[str, Any]) -> None:
+    client, admin = harness["client"], harness["admin"]
+    paths = client.get("/openapi.json", headers=admin).json()["paths"]
+    for kind in ("projects", "tasks", "agents", "workflows", "skills", "tools", "mcp-servers", "policies"):
+        headers = paths[f"/api/replay-safe/{kind}"]["post"]["parameters"]
+        assert next(p for p in headers if p["name"] == "idempotency-key")["required"]
+
+
 def test_create_workflow_replays_same_key_and_rejects_changed_body(
     harness: dict[str, Any],
 ) -> None:
@@ -39,7 +60,7 @@ def test_create_task_replays_same_key(harness: dict[str, Any]) -> None:
     ).json()
     headers = {**admin, "Idempotency-Key": "task-intent"}
     body = {"project_id": project["id"], "title": "one"}
-    first = client.post("/api/tasks", headers=headers, json=body)
+    first = client.post("/api/replay-safe/tasks", headers=headers, json=body)
     replay = client.post("/api/tasks", headers=headers, json=body)
     assert first.status_code == replay.status_code == 201
     assert first.json()["id"] == replay.json()["id"]
@@ -55,7 +76,7 @@ def test_create_project_replay_and_conflict(harness: dict[str, Any]) -> None:
         "allowed_root": "/home/adf/ai-factory",
         "trusted": True,
     }
-    first = client.post("/api/projects", headers=headers, json=body)
+    first = client.post("/api/replay-safe/projects", headers=headers, json=body)
     replay = client.post("/api/projects", headers=headers, json=body)
     assert first.status_code == replay.status_code == 201
     assert first.json()["id"] == replay.json()["id"]
