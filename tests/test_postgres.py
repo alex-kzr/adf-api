@@ -238,6 +238,131 @@ def test_postgres_concurrent_workflow_creation_reuses_one_record(
     assert conflict.json()["code"] == "IDEMPOTENCY_CONFLICT"
 
 
+@pytest.mark.parametrize("winner", ["command", "fence"])
+@pytest.mark.parametrize("case", ["creation", "control"])
+def test_postgres_http_fence_and_creation_serialize(
+    pg: dict[str, Any], monkeypatch: pytest.MonkeyPatch, winner: str, case: str
+) -> None:
+    """A marked separate DB is mandatory; never use an operational database."""
+    from threading import Event
+
+    from adf_api import routes_definitions, routes_reconciliation, routes_runtime
+    from adf_api.models import Definition
+
+    database, client, admin = pg["db"], pg["client"], pg["admin"]
+    with database.transaction() as session:
+        assert session.scalar(text("SHOW transaction_isolation")) == "read committed"
+    entered, release, follower_started, follower_finished = (
+        Event(),
+        Event(),
+        Event(),
+        Event(),
+    )
+    suffix = str(uuid4())
+    key, name = "adf-fence-" + suffix, "adf-fence-flow-" + suffix
+    body = {
+        "name": name,
+        "graph_json": {"schema_version": "1", "nodes": [], "edges": []},
+    }
+    logical = "/api/workflows"
+    actual = "/api/replay-safe/workflows"
+    run_id = None
+    if case == "control":
+        run_id = seed(pg)["run"]["id"]
+        logical = actual = f"/api/runs/{run_id}/pause"
+        body = {}
+    old_save = routes_definitions.save_definition
+    old_fence = routes_reconciliation.fence_idempotency
+    old_control = routes_runtime.control
+
+    def hold_save(*args: Any, **kwargs: Any) -> Any:
+        result = old_save(*args, **kwargs)
+        if winner == "command":
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError("Timed out waiting to release command")
+        return result
+
+    def hold_fence(*args: Any, **kwargs: Any) -> Any:
+        result = old_fence(*args, **kwargs)
+        if winner == "fence":
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError("Timed out waiting to release fence")
+        return result
+
+    def hold_control(*args: Any, **kwargs: Any) -> Any:
+        result = old_control(*args, **kwargs)
+        if winner == "command":
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError("Timed out waiting to release control")
+        return result
+
+    monkeypatch.setattr(routes_definitions, "save_definition", hold_save)
+    monkeypatch.setattr(routes_reconciliation, "fence_idempotency", hold_fence)
+    monkeypatch.setattr(routes_runtime, "control", hold_control)
+
+    def command() -> Any:
+        if winner == "fence":
+            follower_started.set()
+        try:
+            return client.post(
+                actual,
+                headers={**admin, "Idempotency-Key": key},
+                json=body,
+            )
+        finally:
+            if winner == "fence":
+                follower_finished.set()
+
+    def fence() -> Any:
+        if winner == "command":
+            follower_started.set()
+        try:
+            return client.post(
+                "/api/idempotency/fence",
+                headers=admin,
+                json={"method": "POST", "path": logical, "key": key},
+            )
+        finally:
+            if winner == "command":
+                follower_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(command if winner == "command" else fence)
+        assert entered.wait(10), "Winner did not reach its transaction"
+        second = pool.submit(fence if winner == "command" else command)
+        try:
+            assert follower_started.wait(10), "Follower did not start"
+            assert not follower_finished.wait(0.5), "Follower did not wait"
+        finally:
+            release.set()
+        first_response, second_response = (
+            first.result(timeout=10),
+            second.result(timeout=10),
+        )
+
+    if winner == "command":
+        assert first_response.status_code == (201 if case == "creation" else 202)
+        assert second_response.status_code == 200
+        assert second_response.json() == {"status": "completed"}
+    else:
+        assert first_response.status_code == 200
+        assert first_response.json() == {"status": "fenced"}
+        assert second_response.status_code == 409
+        assert second_response.json()["code"] == "IDEMPOTENCY_CONFLICT"
+    with database.transaction() as session:
+        if case == "creation":
+            rows = list(
+                session.scalars(select(Definition).where(Definition.name == name))
+            )
+            assert len(rows) == (1 if winner == "command" else 0)
+        else:
+            run = session.get(Run, run_id)
+            assert run is not None and run.pause_requested is (winner == "command")
+
+
 def test_postgres_concurrent_claim_one_owner_and_epoch(pg: dict[str, Any]) -> None:
     data = seed(pg)
     execution_id = str(uuid4())
