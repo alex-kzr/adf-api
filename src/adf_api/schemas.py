@@ -338,6 +338,12 @@ class ResultInput(LeaseInput):
     result: dict[str, Any] = Field(default_factory=dict)
 
 
+class MockClaimRecoveryInput(Input):
+    worker_id: str = Field(min_length=1, max_length=128)
+    project_id: str = Field(min_length=1, max_length=36)
+    dispatch_id: str = Field(min_length=1, max_length=36)
+
+
 class ArtifactInput(LeaseInput):
     artifact_id: str | None = None
     kind: str = Field(max_length=128)

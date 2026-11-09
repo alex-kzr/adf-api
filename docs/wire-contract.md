@@ -157,3 +157,16 @@ semantic acceptance remain unimplemented; this is an explicit M2 stop.
 Protected creation uses `POST /api/replay-safe/{kind}` with a required `Idempotency-Key` for projects, tasks and registry definitions. The new route shares the existing creation ledger; older APIs return 404 rather than silently accepting an unprotected replay. The frontend uses these routes for creation.
 
 `POST /api/idempotency/fence` accepts a logical method, supported route and original key. It returns `completed` when a ledger entry already exists, or `fenced` when a tombstone has committed. It refuses unknown routes. A failed or lost response is not proof of either outcome; retain the original key. PostgreSQL concurrency was tested only in an isolated instance; no UI integration or deployment is implied.
+
+`POST /internal/executions/{id}/recover-mock-claim` is a source-only, default-off
+worker route. It requires both `ADF_MOCK_RECOVERY_PROJECT_ID` and the existing
+worker token project scope to name exactly one identical test project, plus a
+registered worker scoped only to it and advertising `mock_only`. It checks the
+outbox dispatch binding, allowed root and legacy protocol. With the run and
+execution rows locked, it changes only a pristine `created` execution to a
+terminal failure; a leased, running or uncertain execution is not resolved.
+Already-terminal results are observed without changing them. The response has
+only IDs and terminal status. The test project must be independently selected;
+the worker capability is self-reported and is not an independent security
+boundary. Fake transaction tests do not prove PostgreSQL locking, deployment,
+real queue behavior or suitability for the installed system.

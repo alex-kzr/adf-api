@@ -24,12 +24,14 @@ from .ledger import (
     lease,
     lock_run,
 )
-from .models import Artifact, Audit, Event, Execution, Run, Worker, uid
+from .mock_claim_recovery import recover_created
+from .models import Artifact, Audit, Event, Execution, Outbox, Run, Worker, uid
 from .privacy import canonical, redact
 from .schemas import (
     ArtifactInput,
     EventBatch,
     LeaseInput,
+    MockClaimRecoveryInput,
     ReconcileInput,
     ResultInput,
     WorkerInput,
@@ -256,6 +258,16 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 "request": execution.request,
                 "lease_expires_at": execution.lease_expires_at,
             }
+
+    @router.post("/executions/{execution_id}/recover-mock-claim")
+    def recover_mock_claim(execution_id: str, body: MockClaimRecoveryInput) -> dict[str, Any]:
+        project_id, dispatch_id = identifier(body.project_id), identifier(body.dispatch_id)
+        with database.transaction() as session:
+            run, execution = records(session, execution_id)
+            worker = get(session, Worker, body.worker_id)
+            outbox = get(session, Outbox, dispatch_id)
+            return recover_created(session, settings, run, execution, worker, outbox,
+                                   project_id, dispatch_id, emit)
 
     @router.post("/executions/{execution_id}/heartbeat")
     def heartbeat(execution_id: str, body: LeaseInput) -> dict[str, Any]:

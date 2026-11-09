@@ -28,6 +28,7 @@ class Settings:
     )
     artifact_root: Path = field(default_factory=lambda: Path(".artifacts"))
     worker_project_ids: tuple[str, ...] = ()
+    mock_recovery_project_id: str | None = None
     lease_seconds: int = 45
     telemetry_enabled: bool = False
     langfuse_url: str | None = None
@@ -56,6 +57,7 @@ class Settings:
             worker_project_ids=tuple(
                 json.loads(os.getenv("ADF_WORKER_PROJECT_IDS", "[]"))
             ),
+            mock_recovery_project_id=os.getenv("ADF_MOCK_RECOVERY_PROJECT_ID") or None,
             telemetry_enabled=os.getenv("ADF_TELEMETRY_ENABLED", "false").lower()
             == "true",
             langfuse_url=os.getenv("ADF_LANGFUSE_URL"),

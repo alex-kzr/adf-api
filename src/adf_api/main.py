@@ -35,6 +35,15 @@ from .routes_runtime import build_router as runtime_router
 from .routes_worker import build_router as worker_router
 
 
+def is_worker_route(path: str) -> bool:
+    return path.startswith("/internal/workers") or (
+        path.startswith("/internal/executions/")
+        and path.rsplit("/", 1)[-1] in {
+            "claim", "recover-mock-claim", "heartbeat", "control", "events", "artifacts", "result", "reconcile"
+        }
+    )
+
+
 def error(
     request: Request,
     code: str,
@@ -98,19 +107,7 @@ def create_app(
                 return error(
                     request, "ORIGIN_DENIED", "This origin is not permitted.", 403
                 )
-            worker_route = path.startswith("/internal/workers") or (
-                path.startswith("/internal/executions/")
-                and path.rsplit("/", 1)[-1]
-                in {
-                    "claim",
-                    "heartbeat",
-                    "control",
-                    "events",
-                    "artifacts",
-                    "result",
-                    "reconcile",
-                }
-            )
+            worker_route = is_worker_route(path)
             expected = (
                 settings.worker_token
                 if worker_route
