@@ -1,16 +1,19 @@
 """Exercise the source route with fake transaction records and no server or database."""
 
+import asyncio
 import sys
 import types
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 from adf_api.config import Settings
 from adf_api.errors import DomainError
-from adf_api.main import is_worker_route
+from adf_api.main import create_app, is_worker_route
 from adf_api.models import Execution, Outbox, Worker
 from adf_api.routes_worker import build_router
 from adf_api.schemas import MockClaimRecoveryInput
@@ -35,9 +38,22 @@ def harness(monkeypatch):
     locks = []
 
     class FakeDatabase:
+        fail_commit = False
+
         @contextmanager
         def transaction(self):
-            yield session
+            before = dict(vars(execution))
+            audit_count, event_count = len(session.added), len(events)
+            try:
+                yield session
+                if self.fail_commit:
+                    raise OSError("synthetic commit failure")
+            except Exception:
+                vars(execution).clear()
+                vars(execution).update(before)
+                del session.added[audit_count:]
+                del events[event_count:]
+                raise
 
     def get(_session, model, _identifier, *, lock=False):
         if model is Execution:
@@ -50,13 +66,14 @@ def harness(monkeypatch):
     events = []
     monkeypatch.setattr("adf_api.routes_worker.emit", lambda *_args: events.append(_args[2:]))
     settings = Settings(allowed_roots=("/synthetic",), worker_project_ids=(PROJECT,), mock_recovery_project_id=PROJECT)
-    router = build_router(FakeDatabase(), settings)
+    database = FakeDatabase()
+    router = build_router(database, settings)
     endpoint = next(route.endpoint for route in router.routes if route.path.endswith("/recover-mock-claim"))
     claim = next(route.endpoint for route in router.routes if route.path.endswith("/claim"))
     body = MockClaimRecoveryInput(worker_id=worker.id, project_id=PROJECT, dispatch_id=DISPATCH)
     return SimpleNamespace(call=lambda: endpoint(EXECUTION, body), execution=execution, worker=worker,
                            outbox=outbox, run=run, locks=locks, events=events, session=session, settings=settings,
-                           claim=lambda: claim(EXECUTION, {"worker_id": worker.id}))
+                           claim=lambda: claim(EXECUTION, {"worker_id": worker.id}), database=database)
 
 
 def test_unclaimed_recovery_uses_execution_lock_and_is_idempotent(harness):
@@ -132,6 +149,40 @@ def test_closure_before_claim_prevents_a_new_lease(harness):
 def test_recovery_route_uses_worker_auth_scope():
     assert is_worker_route(f"/internal/executions/{EXECUTION}/recover-mock-claim") is True
     assert is_worker_route(f"/internal/executions/{EXECUTION}/other") is False
+
+
+def test_failed_fake_commit_returns_no_terminal_and_can_retry(harness):
+    harness.database.fail_commit = True
+    with pytest.raises(OSError, match="synthetic commit failure"):
+        harness.call()
+    assert harness.execution.status == "created" and harness.execution.result == {}
+    assert not harness.session.added and not harness.events
+    harness.database.fail_commit = False
+    assert harness.call()["status"] == "failed"
+    assert len(harness.session.added) == len(harness.events) == 1
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_in_process_auth_and_default_off_gate(harness, enabled):
+    settings = replace(harness.settings, admin_token="synthetic-admin", worker_token="synthetic-worker",
+                       orchestrator_token="synthetic-orchestrator",
+                       mock_recovery_project_id=PROJECT if enabled else None)
+    app = create_app(settings=settings, database=harness.database)
+    body = {"worker_id": harness.worker.id, "project_id": PROJECT, "dispatch_id": DISPATCH}
+
+    async def calls():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://synthetic.invalid") as client:
+            path = f"/internal/executions/{EXECUTION}/recover-mock-claim"
+            for token in (None, "synthetic-admin", "synthetic-orchestrator"):
+                headers = {"Authorization": f"Bearer {token}"} if token else {}
+                response = await client.post(path, headers=headers, json=body)
+                assert response.status_code == 401
+                assert harness.execution.status == "created"
+            response = await client.post(path, headers={"Authorization": "Bearer synthetic-worker"}, json=body)
+            assert response.status_code == (200 if enabled else 403)
+            assert harness.execution.status == ("failed" if enabled else "created")
+    asyncio.run(calls())
 
 
 @pytest.mark.parametrize("already_leased", [False, True])
