@@ -47,6 +47,7 @@ def allocation(
         json={"worker_id": "test-worker"},
     )
     assert claim.status_code == 200, claim.text
+    assert claim.json()["newly_claimed"] is True
     return execution_id, {"worker_id": "test-worker", "epoch": claim.json()["epoch"]}
 
 
@@ -63,6 +64,7 @@ def test_duplicate_claim_and_events_are_exactly_once(seeded: dict[str, Any]) -> 
         .json()
     )
     assert again["epoch"] == lease["epoch"]
+    assert again["newly_claimed"] is False
     event = {
         "event_id": str(uuid4()),
         "sequence": 1,
@@ -429,6 +431,21 @@ def test_result_before_ack_is_idempotent_and_terminal_immutable(
         .status_code
         == 409
     )
+
+
+def test_mock_rejection_result_replays_as_the_same_terminal_failure(
+    seeded: dict[str, Any],
+) -> None:
+    execution_id, lease = allocation(seeded)
+    route = "/internal/executions/" + execution_id + "/result"
+    body = {**lease, "status": "failed", "result": {"error_code": "MOCK_ONLY_REJECTED"}}
+    first = seeded["client"].post(route, headers=seeded["worker"], json=body)
+    replay = seeded["client"].post(route, headers=seeded["worker"], json=body)
+    expected = {"persisted": True, "terminal": True, "execution_id": execution_id, "status": "failed"}
+    assert first.status_code == replay.status_code == 200
+    assert first.json() == replay.json() == expected
+    changed = seeded["client"].post(route, headers=seeded["worker"], json={**body, "result": {"error_code": "OTHER"}})
+    assert changed.status_code == 409
 
 
 def test_cancel_during_result_preserves_commit_but_cancels(

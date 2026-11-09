@@ -187,6 +187,7 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                     "EXECUTION_UNCERTAIN",
                     "Reconcile the previous supervisor before reassignment.",
                 )
+            newly_claimed = execution.status == "created"
             if execution.status != "created":
                 if execution.worker_id != worker_id:
                     raise DomainError(
@@ -251,6 +252,7 @@ def build_router(database: Database, settings: Settings) -> APIRouter:
                 "epoch": execution.epoch,
                 "status": execution.status,
                 "terminal": False,
+                "newly_claimed": newly_claimed,
                 "request": execution.request,
                 "lease_expires_at": execution.lease_expires_at,
             }
